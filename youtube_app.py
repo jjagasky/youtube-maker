@@ -1,52 +1,54 @@
 """
-모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v2 (Pixabay 무료 영상 연동)
-- Pixabay 무료 영상 API 연동: 로그인만 하면 즉시 발급되는 무료 API 키로 장면별 배경 영상 자동 결합
-- API 키가 없거나 검색 결과가 없을 때는 깔끔한 다크 그라데이션 카드 배경으로 자동 대체
+모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v3 (Pixabay 무료 영상 연동)
+- Pixabay 무료 영상 API 연동: 장면마다 실제 배경 영상을 자동으로 받아 결합
+- 한 장면(STEP) 안에서도 2~3컷 이상으로 잘라 약 3~5초마다 화면이 바뀝니다
+- 음성은 문장 단위로 합성해 실제 오디오 길이에 영상 길이를 1:1로 맞춥니다
+- API 키가 없거나 검색 결과가 없을 때는 다크 그라데이션 카드 배경으로 자동 대체
 """
 
-import asyncio
 import json
-import os
-import subprocess
-import tempfile
-from pathlib import Path
 
-import edge_tts
-import imageio_ffmpeg
-import requests
 import streamlit as st
-from PIL import Image, ImageDraw, ImageFont
 
-st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v2", page_icon="🎬", layout="centered")
+import video_engine as ve
+
+st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v3", page_icon="🎬", layout="centered")
 
 SAMPLE_JSON = {
     "mode": "shorts",
     "output_name": "brain_doorway_video.mp4",
     "channel_name": "1분 뇌과학 연구소",
     "title": "방에 들어가자마자\n까먹는 진짜 이유",
-    "voice": "ko-KR-InJoonNeural",
-    "rate": "+8%",
+    "voice": "ko-KR-HyunsuMultilingualNeural",
+    "rate": "+4%",
+    "pitch": "-6Hz",
+    "sentence_gap": 0.2,
+    "cut_max": 4.5,
     "scenes": [
         {
             "keyword": "door open",
+            "keywords": ["door open", "walking hallway"],
             "heading": "현관문만 지나면 까먹는 이유",
             "narration": "방금까지 손에 뭘 가지러 왔는지, 문만 열고 들어가면 머릿속이 하얘진 적 있으시죠?",
             "subtitle": "문만 열고 들어가면\n머릿속이 하얘지는 이유!",
         },
         {
             "keyword": "brain network",
+            "keywords": ["brain network", "science laboratory"],
             "heading": "뇌의 문지방 효과",
             "narration": "심리학에서는 이걸 문지방 효과라고 부릅니다. 우리 뇌는 문을 통과할 때마다 새로운 공간이 시작됐다고 판단해요.",
             "subtitle": "뇌는 문을 통과할 때마다\n새 공간이 시작됐다고 판단합니다.",
         },
         {
             "keyword": "desk work",
+            "keywords": ["desk work", "office window"],
             "heading": "기억 파일 자동 정리",
             "narration": "그래서 방금 전 방에서 만든 기억을 서랍에 넣고 리셋 버튼을 눌러버리는 겁니다.",
             "subtitle": "이전 방의 기억을 서랍에 넣고\n리셋 버튼을 눌러버리는 것!",
         },
         {
             "keyword": "thinking idea",
+            "keywords": ["thinking idea", "sunlight window"],
             "heading": "1초 해결 꿀팁",
             "narration": "기억이 안 날 땐 방금 있던 방으로 한 걸음만 다시 돌아가 보세요. 뇌가 아까 서랍을 금방 다시 열어줍니다.",
             "subtitle": "방금 있던 방으로\n한 걸음만 다시 돌아가 보세요!",
@@ -54,225 +56,8 @@ SAMPLE_JSON = {
     ],
 }
 
-
-def get_font(bold: bool = False, size: int = 48):
-    candidates = (
-        [
-            "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-            "C:/Windows/Fonts/malgunbd.ttf",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "C:/Windows/Fonts/malgun.ttf",
-        ]
-    )
-    for path in candidates:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size)
-    return ImageFont.load_default()
-
-
-def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
-    lines = []
-    for paragraph in text.split("\n"):
-        words = paragraph.split(" ")
-        current = ""
-        for w in words:
-            test = (current + " " + w).strip()
-            bbox = draw.textbbox((0, 0), test, font=font)
-            if bbox[2] - bbox[0] <= max_width:
-                current = test
-            else:
-                if current:
-                    lines.append(current)
-                current = w
-        if current:
-            lines.append(current)
-    return lines
-
-
-def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, total_scenes, save_path, transparent=False):
-    W, H = (1080, 1920) if mode == "shorts" else (1920, 1080)
-    if transparent:
-        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        if mode == "shorts":
-            draw.rectangle([0, 0, W, 520], fill=(10, 15, 30, 165))
-            draw.rectangle([0, 1180, W, H], fill=(10, 15, 30, 185))
-        else:
-            draw.rectangle([0, 0, W, 240], fill=(10, 15, 30, 160))
-            draw.rectangle([0, 760, W, H], fill=(10, 15, 30, 185))
-    else:
-        img = Image.new("RGB", (W, H), (15, 23, 42))
-        draw = ImageDraw.Draw(img)
-        for y in range(H):
-            ratio = y / H
-            r = int(15 + (24 - 15) * ratio)
-            g = int(23 + (42 - 23) * ratio)
-            b = int(42 + (72 - 42) * ratio)
-            draw.line([(0, y), (W, y)], fill=(r, g, b))
-
-    f_badge = get_font(bold=True, size=34 if mode == "shorts" else 30)
-    f_title = get_font(bold=True, size=62 if mode == "shorts" else 50)
-    f_head = get_font(bold=True, size=44 if mode == "shorts" else 40)
-    f_sub = get_font(bold=True, size=52 if mode == "shorts" else 44)
-
-    if mode == "shorts":
-        draw.rounded_rectangle([80, 120, 540, 190], radius=35, fill=(16, 185, 129, 255))
-        draw.text((310, 155), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
-
-        y_cursor = 230
-        for line in title.split("\n"):
-            draw.text((80, y_cursor), line, font=f_title, fill=(255, 255, 255, 255))
-            y_cursor += 80
-
-        if not transparent:
-            draw.rounded_rectangle([70, 620, W - 70, 1120], radius=32, fill=(30, 41, 59), outline=(51, 65, 85), width=3)
-
-        draw.text((W // 2, 1250), f"STEP {scene_idx + 1} · {heading}", font=f_head, fill=(52, 211, 153, 255), anchor="mm")
-        sub_lines = wrap_text(draw, subtitle, f_sub, W - 160)
-        sy = 1360
-        for sl in sub_lines:
-            draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
-            sy += 74
-    else:
-        draw.rounded_rectangle([80, 50, 500, 110], radius=30, fill=(16, 185, 129, 255))
-        draw.text((290, 80), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
-        draw.text((80, 140), title.replace("\n", " "), font=f_title, fill=(255, 255, 255, 255))
-
-        draw.text((W // 2, 815), heading, font=f_head, fill=(52, 211, 153, 255), anchor="mm")
-        sub_lines = wrap_text(draw, subtitle, f_sub, W - 220)
-        sy = 895 if len(sub_lines) > 1 else 925
-        for sl in sub_lines:
-            draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
-            sy += 60
-
-    img.save(save_path)
-
-
-def fetch_pixabay_video(keyword: str, api_key: str, out_mp4: str) -> bool:
-    if not api_key or not keyword:
-        return False
-    params = {
-        "key": api_key.strip(),
-        "q": keyword.strip(),
-        "per_page": 3,
-        "safesearch": "true",
-    }
-    try:
-        resp = requests.get("https://pixabay.com/api/videos/", params=params, timeout=12)
-        if resp.status_code != 200:
-            return False
-        hits = resp.json().get("hits", [])
-        if not hits:
-            return False
-        videos = hits[0].get("videos", {})
-        # medium 또는 small 화질 선택 (빠른 합성)
-        vid_url = (
-            videos.get("medium", {}).get("url")
-            or videos.get("large", {}).get("url")
-            or videos.get("small", {}).get("url")
-        )
-        if not vid_url:
-            return False
-        v_resp = requests.get(vid_url, timeout=25)
-        if v_resp.status_code == 200:
-            with open(out_mp4, "wb") as f:
-                f.write(v_resp.content)
-            return True
-    except Exception:
-        return False
-    return False
-
-
-async def generate_tts(text: str, voice: str, rate: str, out_mp3: str):
-    communicate = edge_tts.Communicate(text, voice=voice, rate=rate)
-    await communicate.save(out_mp3)
-
-
-async def build_mp4_bytes(cfg: dict, pixabay_key: str) -> bytes:
-    mode = cfg.get("mode", "shorts")
-    channel_name = cfg.get("channel_name", "내 유튜브 채널")
-    title = cfg.get("title", "제목")
-    voice = cfg.get("voice", "ko-KR-InJoonNeural")
-    rate = cfg.get("rate", "+8%")
-    scenes = cfg.get("scenes", [])
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    W, H = (1080, 1920) if mode == "shorts" else (1920, 1080)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        clip_paths = []
-        total = len(scenes)
-        progress = st.progress(0, text="영상 생성 준비 중...")
-
-        for idx, sc in enumerate(scenes):
-            progress.progress(idx / max(total, 1), text=f"장면 {idx + 1}/{total} 무료 영상 검색 · 음성 합성 중...")
-            mp3_path = os.path.join(tmpdir, f"audio_{idx}.mp3")
-            bg_vid_path = os.path.join(tmpdir, f"bg_{idx}.mp4")
-            overlay_path = os.path.join(tmpdir, f"overlay_{idx}.png")
-            clip_path = os.path.join(tmpdir, f"clip_{idx}.mp4")
-
-            await generate_tts(sc["narration"], voice, rate, mp3_path)
-            has_bg = fetch_pixabay_video(sc.get("keyword", ""), pixabay_key, bg_vid_path)
-
-            render_overlay_png(
-                mode=mode,
-                channel_name=channel_name,
-                title=title,
-                heading=sc.get("heading", ""),
-                subtitle=sc.get("subtitle", sc.get("narration", "")),
-                scene_idx=idx,
-                total_scenes=total,
-                save_path=overlay_path,
-                transparent=has_bg,
-            )
-
-            if has_bg:
-                vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[bg];[bg][1:v]overlay=0:0"
-                cmd = [
-                    ffmpeg_exe, "-y",
-                    "-stream_loop", "-1", "-i", bg_vid_path,
-                    "-i", overlay_path,
-                    "-i", mp3_path,
-                    "-filter_complex", vf,
-                    "-map", "2:a",
-                    "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k",
-                    "-pix_fmt", "yuv420p", "-shortest", clip_path,
-                ]
-            else:
-                cmd = [
-                    ffmpeg_exe, "-y",
-                    "-loop", "1", "-i", overlay_path,
-                    "-i", mp3_path,
-                    "-c:v", "libx264", "-tune", "stillimage", "-c:a", "aac", "-b:a", "192k",
-                    "-pix_fmt", "yuv420p", "-shortest", clip_path,
-                ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            clip_paths.append(clip_path)
-
-        progress.progress(0.95, text="최종 MP4 파일 합치는 중...")
-        list_txt = os.path.join(tmpdir, "concat.txt")
-        with open(list_txt, "w", encoding="utf-8") as f:
-            for cp in clip_paths:
-                f.write(f"file '{Path(cp).as_posix()}'\n")
-
-        final_out = os.path.join(tmpdir, "final.mp4")
-        subprocess.run(
-            [ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", list_txt, "-c", "copy", final_out],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
-        progress.progress(1.0, text="완성되었습니다!")
-        with open(final_out, "rb") as f:
-            return f.read()
-
-
-st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v2")
-st.caption("Pixabay 무료 API 키를 입력하면 장면마다 실제 배경 영상이 자동으로 깔립니다.")
+st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v3")
+st.caption("Pixabay 무료 API 키를 입력하면 장면마다 실제 배경 영상이 3~5초 간격으로 바뀌며 깔립니다.")
 
 pixabay_key = st.text_input(
     "Pixabay 무료 API 키 (선택 사항 — 비워두면 깔끔한 카드 배경으로 제작)",
@@ -280,8 +65,30 @@ pixabay_key = st.text_input(
     help="pixabay.com/api/docs/ 에서 로그인하면 바로 보이는 API 키를 붙여넣으세요.",
 )
 
+with st.expander("🎙️ 음성 톤 설정 (기본: 차분한 중저음)", expanded=False):
+    tone = st.selectbox("톤 프리셋", list(ve.TONE_PRESETS.keys()), index=0)
+    preset = ve.TONE_PRESETS.get(tone)
+    default_voice = preset["voice"] if preset else ve.DEFAULT_VOICE
+    default_rate = preset["rate"] if preset else 4
+    default_pitch = preset["pitch"] if preset else -6
+
+    voice_label = st.selectbox(
+        "음성",
+        list(ve.VOICE_OPTIONS.keys()),
+        index=list(ve.VOICE_OPTIONS.values()).index(default_voice)
+        if default_voice in ve.VOICE_OPTIONS.values()
+        else 0,
+        key=f"voice_{tone}",
+    )
+    rate_pct = st.slider("말 속도 (%)", min_value=-10, max_value=20, value=int(default_rate), step=1,
+                         key=f"rate_{tone}")
+    pitch_hz = st.slider("피치 (Hz · 낮을수록 중저음)", min_value=-15, max_value=6,
+                         value=int(default_pitch), step=1, key=f"pitch_{tone}")
+    st.caption("프리셋을 고른 뒤 슬라이더로 중저음·속도를 더 다듬을 수 있습니다. "
+               "'JSON 설정 그대로'를 고르면 아래 대본 안의 voice/rate/pitch 값이 쓰입니다.")
+
 json_input = st.text_area(
-    "대본(JSON)을 붙여넣으세요 (keyword 항목으로 무료 영상을 자동 검색합니다)",
+    "대본(JSON)을 붙여넣으세요 (keyword / keywords 항목으로 무료 영상을 자동 검색합니다)",
     value=json.dumps(SAMPLE_JSON, ensure_ascii=False, indent=2),
     height=340,
 )
@@ -289,8 +96,28 @@ json_input = st.text_area(
 if st.button("무료 영상 결합 MP4 만들기", type="primary", use_container_width=True):
     try:
         cfg = json.loads(json_input)
-        mp4_data = asyncio.run(build_mp4_bytes(cfg, pixabay_key))
+    except json.JSONDecodeError as e:
+        st.error(f"대본(JSON) 형식이 올바르지 않습니다: {e}")
+        st.stop()
+
+    progress = st.progress(0.0, text="영상 생성 준비 중...")
+
+    def report(frac, text):
+        progress.progress(min(max(float(frac), 0.0), 1.0), text=text)
+
+    overrides = {"tone": tone}
+    if preset is not None:
+        overrides.update(
+            {
+                "voice": ve.VOICE_OPTIONS.get(voice_label),
+                "rate_pct": rate_pct,
+                "pitch_hz": pitch_hz,
+            }
+        )
+    try:
+        mp4_data = ve.build_video_sync(cfg, pixabay_key, progress=report, overrides=overrides)
         st.video(mp4_data)
+        st.success("완성! 오디오와 영상 길이가 정확히 일치합니다.")
         st.download_button(
             label="MP4 파일 다운로드",
             data=mp4_data,
