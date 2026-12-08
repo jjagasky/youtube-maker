@@ -1,7 +1,7 @@
 """
-모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v2
-- Pexels 무료 영상 API 연동: 장면별 영어 키워드("keyword")로 무료 고화질 배경 영상을 자동 검색·결합
-- Pexels API 키가 없거나 검색 결과가 없을 때는 깔끔한 다크 그라데이션 카드 배경으로 자동 대체
+모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v2 (Pixabay 무료 영상 연동)
+- Pixabay 무료 영상 API 연동: 로그인만 하면 즉시 발급되는 무료 API 키로 장면별 배경 영상 자동 결합
+- API 키가 없거나 검색 결과가 없을 때는 깔끔한 다크 그라데이션 카드 배경으로 자동 대체
 """
 
 import asyncio
@@ -21,32 +21,32 @@ st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v2", pa
 
 SAMPLE_JSON = {
     "mode": "shorts",
-    "output_name": "brain_doorway_pexels.mp4",
+    "output_name": "brain_doorway_video.mp4",
     "channel_name": "1분 뇌과학 연구소",
     "title": "방에 들어가자마자\n까먹는 진짜 이유",
     "voice": "ko-KR-InJoonNeural",
     "rate": "+8%",
     "scenes": [
         {
-            "keyword": "person opening door",
+            "keyword": "door open",
             "heading": "현관문만 지나면 까먹는 이유",
             "narration": "방금까지 손에 뭘 가지러 왔는지, 문만 열고 들어가면 머릿속이 하얘진 적 있으시죠?",
             "subtitle": "문만 열고 들어가면\n머릿속이 하얘지는 이유!",
         },
         {
-            "keyword": "brain network technology",
+            "keyword": "brain network",
             "heading": "뇌의 문지방 효과",
             "narration": "심리학에서는 이걸 문지방 효과라고 부릅니다. 우리 뇌는 문을 통과할 때마다 새로운 공간이 시작됐다고 판단해요.",
             "subtitle": "뇌는 문을 통과할 때마다\n새 공간이 시작됐다고 판단합니다.",
         },
         {
-            "keyword": "organizing files desk",
+            "keyword": "desk work",
             "heading": "기억 파일 자동 정리",
             "narration": "그래서 방금 전 방에서 만든 기억을 서랍에 넣고 리셋 버튼을 눌러버리는 겁니다.",
             "subtitle": "이전 방의 기억을 서랍에 넣고\n리셋 버튼을 눌러버리는 것!",
         },
         {
-            "keyword": "person thinking lightbulb",
+            "keyword": "thinking idea",
             "heading": "1초 해결 꿀팁",
             "narration": "기억이 안 날 땐 방금 있던 방으로 한 걸음만 다시 돌아가 보세요. 뇌가 아까 서랍을 금방 다시 열어줍니다.",
             "subtitle": "방금 있던 방으로\n한 걸음만 다시 돌아가 보세요!",
@@ -99,7 +99,6 @@ def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, 
     if transparent:
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        # 영상 위 가독성을 위한 반투명 어두운 상하단 그라데이션 박스
         if mode == "shorts":
             draw.rectangle([0, 0, W, 520], fill=(10, 15, 30, 165))
             draw.rectangle([0, 1180, W, H], fill=(10, 15, 30, 185))
@@ -133,7 +132,6 @@ def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, 
         if not transparent:
             draw.rounded_rectangle([70, 620, W - 70, 1120], radius=32, fill=(30, 41, 59), outline=(51, 65, 85), width=3)
 
-        # 소제목 + 자막
         draw.text((W // 2, 1250), f"STEP {scene_idx + 1} · {heading}", font=f_head, fill=(52, 211, 153, 255), anchor="mm")
         sub_lines = wrap_text(draw, subtitle, f_sub, W - 160)
         sy = 1360
@@ -155,31 +153,32 @@ def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, 
     img.save(save_path)
 
 
-def fetch_pexels_video(keyword: str, api_key: str, mode: str, out_mp4: str) -> bool:
+def fetch_pixabay_video(keyword: str, api_key: str, out_mp4: str) -> bool:
     if not api_key or not keyword:
         return False
-    orientation = "portrait" if mode == "shorts" else "landscape"
-    headers = {"Authorization": api_key.strip()}
-    params = {"query": keyword, "orientation": orientation, "per_page": 3, "size": "medium"}
+    params = {
+        "key": api_key.strip(),
+        "q": keyword.strip(),
+        "per_page": 3,
+        "safesearch": "true",
+    }
     try:
-        resp = requests.get("https://api.pexels.com/videos/search", headers=headers, params=params, timeout=12)
+        resp = requests.get("https://pixabay.com/api/videos/", params=params, timeout=12)
         if resp.status_code != 200:
             return False
-        videos = resp.json().get("videos", [])
-        if not videos:
+        hits = resp.json().get("hits", [])
+        if not hits:
             return False
-        files = videos[0].get("video_files", [])
-        # 적당한 HD 화질 선택
-        chosen = None
-        for vf in files:
-            if vf.get("file_type") == "video/mp4" and vf.get("width", 0) >= 720:
-                chosen = vf.get("link")
-                break
-        if not chosen and files:
-            chosen = files[0].get("link")
-        if not chosen:
+        videos = hits[0].get("videos", {})
+        # medium 또는 small 화질 선택 (빠른 합성)
+        vid_url = (
+            videos.get("medium", {}).get("url")
+            or videos.get("large", {}).get("url")
+            or videos.get("small", {}).get("url")
+        )
+        if not vid_url:
             return False
-        v_resp = requests.get(chosen, timeout=25)
+        v_resp = requests.get(vid_url, timeout=25)
         if v_resp.status_code == 200:
             with open(out_mp4, "wb") as f:
                 f.write(v_resp.content)
@@ -194,7 +193,7 @@ async def generate_tts(text: str, voice: str, rate: str, out_mp3: str):
     await communicate.save(out_mp3)
 
 
-async def build_mp4_bytes(cfg: dict, pexels_key: str) -> bytes:
+async def build_mp4_bytes(cfg: dict, pixabay_key: str) -> bytes:
     mode = cfg.get("mode", "shorts")
     channel_name = cfg.get("channel_name", "내 유튜브 채널")
     title = cfg.get("title", "제목")
@@ -217,7 +216,7 @@ async def build_mp4_bytes(cfg: dict, pexels_key: str) -> bytes:
             clip_path = os.path.join(tmpdir, f"clip_{idx}.mp4")
 
             await generate_tts(sc["narration"], voice, rate, mp3_path)
-            has_bg = fetch_pexels_video(sc.get("keyword", ""), pexels_key, mode, bg_vid_path)
+            has_bg = fetch_pixabay_video(sc.get("keyword", ""), pixabay_key, bg_vid_path)
 
             render_overlay_png(
                 mode=mode,
@@ -232,7 +231,6 @@ async def build_mp4_bytes(cfg: dict, pexels_key: str) -> bytes:
             )
 
             if has_bg:
-                # 무료 배경 영상 반복(-stream_loop -1) + 화면 비율 맞춰 자르기 + 투명 자막 PNG 덮어씌우기
                 vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[bg];[bg][1:v]overlay=0:0"
                 cmd = [
                     ffmpeg_exe, "-y",
@@ -274,12 +272,12 @@ async def build_mp4_bytes(cfg: dict, pexels_key: str) -> bytes:
 
 
 st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v2")
-st.caption("Pexels 무료 영상 API 키를 입력하면 장면마다 실제 배경 영상이 자동으로 깔립니다.")
+st.caption("Pixabay 무료 API 키를 입력하면 장면마다 실제 배경 영상이 자동으로 깔립니다.")
 
-pexels_key = st.text_input(
-    "Pexels 무료 API 키 (선택 사항 — 비워두면 깔끔한 카드 배경으로 제작)",
+pixabay_key = st.text_input(
+    "Pixabay 무료 API 키 (선택 사항 — 비워두면 깔끔한 카드 배경으로 제작)",
     type="password",
-    help="pexels.com/api 에서 무료 가입 후 발급받은 API 키를 넣으면 움직이는 배경 영상이 자동 결합됩니다.",
+    help="pixabay.com/api/docs/ 에서 로그인하면 바로 보이는 API 키를 붙여넣으세요.",
 )
 
 json_input = st.text_area(
@@ -291,7 +289,7 @@ json_input = st.text_area(
 if st.button("무료 영상 결합 MP4 만들기", type="primary", use_container_width=True):
     try:
         cfg = json.loads(json_input)
-        mp4_data = asyncio.run(build_mp4_bytes(cfg, pexels_key))
+        mp4_data = asyncio.run(build_mp4_bytes(cfg, pixabay_key))
         st.video(mp4_data)
         st.download_button(
             label="MP4 파일 다운로드",
