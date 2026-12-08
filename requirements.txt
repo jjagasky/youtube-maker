@@ -3,3 +3,4 @@ streamlit
 edge-tts
 pillow
 imageio-ffmpeg
+requests
