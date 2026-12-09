@@ -1,9 +1,20 @@
 """
-영상 제작 엔진 (Streamlit 비의존) — v3
+영상 제작 엔진 (Streamlit 비의존) — v4
 ================================================================
-2026-12-09 수정: 오디오/비디오 길이 불일치 + 정지 화면 버그
+2026-12-09 수정 ①: 오디오/비디오 길이 불일치 + 정지 화면 버그
+2026-12-09 수정 ②: 16:9 롱폼 모드 추가 + 180초 잘림 점검 + 결과 길이/해상도 검증
 
-[v2의 문제]
+[v4 추가]
+ - 출력 포맷 선택: shorts(1080×1920) / longform_720p(1280×720) / longform_1080p(1920×1080).
+   레이아웃(배지·제목·STEP·자막)은 프레임 높이에 비례해 그려 어떤 비율에서도 잘리지 않는다.
+ - 배경 클립은 scale=W:H(increase) + crop=W:H 로 채워 가로·세로 모두 찌그러지지 않고,
+   카드 배경(키 없음)일 때는 가운데 패널을 둔다.
+ - 롱폼은 컷 호흡을 기본 3.5~7.0초로 길게(쇼츠는 기존 2.2~4.5초 그대로).
+ - 180초 하드 리밋은 '원래 없었다'(전 커밋 이력 확인). 대신 합성 직후 ffmpeg로
+   결과 파일의 길이·해상도를 실측해 음성 길이와 다르면(잘림/느려짐) 예외로 알린다.
+ - 유튜브는 3분 이하의 세로/정사각 영상을 쇼츠로 분류하므로 생성 전·후에 경고한다.
+
+[v3 해결]
  1) `-stream_loop -1` 입력에 `-shortest`만 걸어 씬 길이를 오디오에 맡겼다.
     → ffmpeg 버전/클립에 따라 `-shortest`가 먹지 않아 비디오가 오디오보다 길어짐
       (실측: 오디오 34.21s vs 비디오 59.72s / 900프레임).
@@ -73,6 +84,43 @@ DEFAULTS = {
     "preset": "veryfast",
 }
 
+# ── 출력 포맷 (9:16 쇼츠 / 16:9 롱폼) ────────────────────────────────────
+# 쇼츠: 세로 1080×1920.  롱폼: 가로 1280×720(빠름·안정) / 1920×1080(고화질).
+# 길이 상한은 두지 않는다 — 대본/음성 전체 길이가 그대로 영상 길이가 된다.
+FORMATS = {
+    "shorts": {
+        "mode": "shorts",
+        "width": 1080,
+        "height": 1920,
+        "label": "📱 쇼츠 (9:16 세로 · 1080×1920)",
+        "short_label": "쇼츠 9:16",
+    },
+    "longform_720p": {
+        "mode": "longform",
+        "width": 1280,
+        "height": 720,
+        "label": "🖥️ 롱폼 (16:9 가로 · 1280×720)",
+        "short_label": "롱폼 16:9 · 720p",
+    },
+    "longform_1080p": {
+        "mode": "longform",
+        "width": 1920,
+        "height": 1080,
+        "label": "🖥️ 롱폼 (16:9 가로 · 1920×1080)",
+        "short_label": "롱폼 16:9 · 1080p",
+    },
+}
+DEFAULT_FORMAT = "shorts"
+DEFAULT_LONGFORM_RESOLUTION = "720p"
+
+# 롱폼은 컷 호흡을 조금 더 길게(4~7초) 가져간다. 쇼츠(2.2~4.5초)는 그대로 유지.
+LONGFORM_DEFAULTS = {
+    "cut_min": 3.5,
+    "cut_max": 7.0,
+}
+
+YOUTUBE_SHORTS_MAX_SECONDS = vt.YOUTUBE_SHORTS_MAX_SECONDS
+
 _GENERIC_QUERIES = [
     "nature landscape",
     "city street night",
@@ -83,23 +131,23 @@ _GENERIC_QUERIES = [
 
 # ── 폰트 · 오버레이 ──────────────────────────────────────────────────────
 
+_REGULAR_FONTS = [
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
+    "C:/Windows/Fonts/malgun.ttf",
+]
+_BOLD_FONTS = [
+    "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Bold.otf",
+    "C:/Windows/Fonts/malgunbd.ttf",
+]
+
+
 def get_font(bold: bool = False, size: int = 48):
-    candidates = (
-        [
-            "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-            "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Bold.otf",
-            "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
-            "C:/Windows/Fonts/malgunbd.ttf",
-        ]
-        if bold
-        else [
-            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
-            "C:/Windows/Fonts/malgun.ttf",
-        ]
-    )
+    # 굵은 글꼴이 없는 환경에서는 일반 글꼴로 대체한다(한글이 네모로 깨지지 않게).
+    candidates = (_BOLD_FONTS + _REGULAR_FONTS) if bold else _REGULAR_FONTS
     for path in candidates:
         if os.path.exists(path):
             try:
@@ -128,17 +176,33 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
     return lines
 
 
-def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, total_scenes, save_path, transparent=False):
-    W, H = (1080, 1920) if mode == "shorts" else (1920, 1080)
+def overlay_size(mode: str, width: int | None = None, height: int | None = None) -> tuple[int, int]:
+    """오버레이 PNG 크기 — 출력 프레임과 정확히 같아야 한다."""
+    if width and height:
+        return int(width), int(height)
+    return (1080, 1920) if mode == "shorts" else (1920, 1080)
+
+
+def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, total_scenes, save_path,
+                       transparent=False, width=None, height=None):
+    W, H = overlay_size(mode, width, height)
+    # 9:16은 1920높이, 16:9는 1080높이를 기준으로 모든 좌표·폰트를 비례 축소한다.
+    # (1080×1920 / 1920×1080은 배율 1.0 → 기존 레이아웃과 픽셀 단위로 동일)
+    s = H / (1920.0 if mode == "shorts" else 1080.0)
+
+    def px(v):
+        return int(round(v * s))
+
     if transparent:
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
         if mode == "shorts":
-            draw.rectangle([0, 0, W, 520], fill=(10, 15, 30, 165))
-            draw.rectangle([0, 1180, W, H], fill=(10, 15, 30, 185))
+            draw.rectangle([0, 0, W, px(520)], fill=(10, 15, 30, 165))
+            draw.rectangle([0, px(1180), W, H], fill=(10, 15, 30, 185))
         else:
-            draw.rectangle([0, 0, W, 240], fill=(10, 15, 30, 160))
-            draw.rectangle([0, 760, W, H], fill=(10, 15, 30, 185))
+            # 16:9 가로: 상단 제목 띠 + 하단 자막 띠(아래 3분의 1). 쇼츠 레이아웃과 무관하게 설계.
+            draw.rectangle([0, 0, W, px(240)], fill=(10, 15, 30, 160))
+            draw.rectangle([0, px(760), W, H], fill=(10, 15, 30, 185))
     else:
         img = Image.new("RGB", (W, H), (15, 23, 42))
         draw = ImageDraw.Draw(img)
@@ -149,40 +213,51 @@ def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, 
             b = int(42 + (72 - 42) * ratio)
             draw.line([(0, y), (W, y)], fill=(r, g, b))
 
-    f_badge = get_font(bold=True, size=34 if mode == "shorts" else 30)
-    f_title = get_font(bold=True, size=62 if mode == "shorts" else 50)
-    f_head = get_font(bold=True, size=44 if mode == "shorts" else 40)
-    f_sub = get_font(bold=True, size=52 if mode == "shorts" else 44)
+    f_badge = get_font(bold=True, size=px(34 if mode == "shorts" else 30))
+    f_title = get_font(bold=True, size=px(62 if mode == "shorts" else 50))
+    f_head = get_font(bold=True, size=px(44 if mode == "shorts" else 40))
+    f_sub = get_font(bold=True, size=px(52 if mode == "shorts" else 44))
 
     if mode == "shorts":
-        draw.rounded_rectangle([80, 120, 540, 190], radius=35, fill=(16, 185, 129, 255))
-        draw.text((310, 155), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
+        draw.rounded_rectangle([px(80), px(120), px(540), px(190)], radius=px(35), fill=(16, 185, 129, 255))
+        draw.text((px(310), px(155)), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
 
-        y_cursor = 230
+        y_cursor = px(230)
         for line in title.split("\n"):
-            draw.text((80, y_cursor), line, font=f_title, fill=(255, 255, 255, 255))
-            y_cursor += 80
+            draw.text((px(80), y_cursor), line, font=f_title, fill=(255, 255, 255, 255))
+            y_cursor += px(80)
 
         if not transparent:
-            draw.rounded_rectangle([70, 620, W - 70, 1120], radius=32, fill=(30, 41, 59), outline=(51, 65, 85), width=3)
+            draw.rounded_rectangle([px(70), px(620), W - px(70), px(1120)], radius=px(32),
+                                   fill=(30, 41, 59), outline=(51, 65, 85), width=max(1, px(3)))
 
-        draw.text((W // 2, 1250), f"STEP {scene_idx + 1} · {heading}", font=f_head, fill=(52, 211, 153, 255), anchor="mm")
-        sub_lines = wrap_text(draw, subtitle, f_sub, W - 160)
-        sy = 1360
+        draw.text((W // 2, px(1250)), f"STEP {scene_idx + 1} · {heading}", font=f_head,
+                  fill=(52, 211, 153, 255), anchor="mm")
+        sub_lines = wrap_text(draw, subtitle, f_sub, W - px(160))
+        sy = px(1360)
         for sl in sub_lines:
             draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
-            sy += 74
+            sy += px(74)
     else:
-        draw.rounded_rectangle([80, 50, 500, 110], radius=30, fill=(16, 185, 129, 255))
-        draw.text((290, 80), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
-        draw.text((80, 140), title.replace("\n", " "), font=f_title, fill=(255, 255, 255, 255))
+        # ── 16:9 가로 레이아웃 ──
+        # 상단: 채널 배지 + 제목(띠 안쪽), 하단: STEP 제목 + 자막(띠 안쪽).
+        if not transparent:
+            # 배경 영상이 없을 때 비는 가운데를 쇼츠 카드처럼 채운다.
+            draw.rounded_rectangle([px(200), px(300), W - px(200), px(700)], radius=px(28),
+                                   fill=(30, 41, 59, 255), outline=(51, 65, 85, 255), width=max(1, px(3)))
+            draw.text((W // 2, px(500)), f"STEP {scene_idx + 1} / {total_scenes}", font=f_head,
+                      fill=(52, 211, 153, 255), anchor="mm")
 
-        draw.text((W // 2, 815), heading, font=f_head, fill=(52, 211, 153, 255), anchor="mm")
-        sub_lines = wrap_text(draw, subtitle, f_sub, W - 220)
-        sy = 895 if len(sub_lines) > 1 else 925
+        draw.rounded_rectangle([px(80), px(50), px(500), px(110)], radius=px(30), fill=(16, 185, 129, 255))
+        draw.text((px(290), px(80)), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
+        draw.text((px(80), px(140)), title.replace("\n", " "), font=f_title, fill=(255, 255, 255, 255))
+
+        draw.text((W // 2, px(815)), heading, font=f_head, fill=(52, 211, 153, 255), anchor="mm")
+        sub_lines = wrap_text(draw, subtitle, f_sub, W - px(220))
+        sy = px(895) if len(sub_lines) > 1 else px(925)
         for sl in sub_lines:
             draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
-            sy += 60
+            sy += px(60)
 
     img.save(save_path)
     return save_path
@@ -202,20 +277,31 @@ def _run(cmd: list[str]) -> str:
     return p.stderr or ""
 
 
-def probe_duration(path: str) -> float:
-    """ffprobe 없이 ffmpeg -i stderr의 Duration을 읽는다(클립 길이 파악용)."""
+def probe_video(path: str) -> dict:
+    """ffprobe 없이 ffmpeg -i stderr에서 길이·해상도·오디오 유무를 읽는다."""
+    info = {"duration": 0.0, "width": 0, "height": 0, "has_audio": False}
     try:
         p = subprocess.run(
             [ffmpeg_exe(), "-hide_banner", "-i", path],
             capture_output=True, text=True, errors="replace",
         )
     except Exception:
-        return 0.0
-    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr or "")
-    if not m:
-        return 0.0
-    h, mi, s = m.groups()
-    return int(h) * 3600 + int(mi) * 60 + float(s)
+        return info
+    text = p.stderr or ""
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if m:
+        h, mi, s = m.groups()
+        info["duration"] = int(h) * 3600 + int(mi) * 60 + float(s)
+    v = re.search(r"Video:[^\n]*?(\d{2,5})x(\d{2,5})[,\s]", text)
+    if v:
+        info["width"], info["height"] = int(v.group(1)), int(v.group(2))
+    info["has_audio"] = "Audio:" in text
+    return info
+
+
+def probe_duration(path: str) -> float:
+    """ffprobe 없이 ffmpeg -i stderr의 Duration을 읽는다(클립 길이 파악용)."""
+    return probe_video(path)["duration"]
 
 
 def decode_to_wav(src: str, dst: str, rate: int = AUDIO_RATE) -> None:
@@ -445,8 +531,40 @@ def render_segment(bg_path, bg_dur, overlay_path, frames, W, H, fps, out_path, c
 
 # ── 옵션 해석 ───────────────────────────────────────────────────────────
 
+def resolve_format(cfg: dict | None = None, overrides: dict | None = None) -> dict:
+    """출력 포맷(9:16 쇼츠 / 16:9 롱폼)을 결정한다.
+
+    우선순위
+      1) overrides["format"]  (UI 포맷 선택: shorts / longform_720p / longform_1080p)
+      2) cfg["format"]
+      3) cfg["mode"] (legacy JSON: "shorts" / "longform" + cfg["resolution"] "720p"|"1080p")
+      4) 기본값 shorts
+    """
+    cfg = cfg or {}
+    overrides = overrides or {}
+
+    key = overrides.get("format") or cfg.get("format")
+    if key not in FORMATS:
+        mode = str(overrides.get("mode") or cfg.get("mode") or "shorts").strip().lower()
+        if mode in ("longform", "long", "landscape", "wide", "16:9", "가로"):
+            res = str(overrides.get("resolution") or cfg.get("resolution") or DEFAULT_LONGFORM_RESOLUTION).lower()
+            key = "longform_1080p" if ("1080" in res or "fhd" in res) else "longform_720p"
+        else:
+            key = DEFAULT_FORMAT
+
+    spec = FORMATS[key]
+    out = {"key": key, **spec}
+    out["is_longform"] = spec["mode"] == "longform"
+    out["vertical"] = spec["height"] > spec["width"]
+    return out
+
+
 def resolve_options(cfg: dict, overrides: dict | None = None) -> dict:
+    fmt = resolve_format(cfg, overrides)
     opts = dict(DEFAULTS)
+    if fmt["is_longform"]:
+        # 롱폼은 컷 호흡을 길게(기본 3.5~7.0초). JSON에서 직접 지정하면 그 값이 우선.
+        opts.update(LONGFORM_DEFAULTS)
     overrides = overrides or {}
 
     # 톤 프리셋
@@ -497,10 +615,40 @@ def _progress(cb, frac: float, text: str) -> None:
             pass
 
 
+# ── 대본 분량 미리보기 · 유튜브 분류 안내 ─────────────────────────────────
+
+def estimate_script(cfg: dict, overrides: dict | None = None) -> dict:
+    """대본(JSON)의 글자 수·문장 수·예상 길이(초)를 반환한다(생성 전 미리보기)."""
+    opts = resolve_options(cfg or {}, overrides)
+    stats = vt.estimate_script(
+        (cfg or {}).get("scenes") or [],
+        rate_pct=int(opts.get("rate_pct", 0)),
+        sentence_gap=float(opts.get("sentence_gap", 0.2)),
+        scene_lead=float(opts.get("scene_lead", 0.1)),
+        scene_tail=float(opts.get("scene_tail", 0.35)),
+    )
+    return stats
+
+
+def chars_needed_for(seconds: float, rate_pct: int = 0) -> int:
+    return vt.chars_needed_for(seconds, rate_pct)
+
+
+def will_be_youtube_shorts(seconds: float, width: int, height: int) -> bool:
+    return vt.will_be_youtube_shorts(seconds, width, height)
+
+
+def format_seconds(seconds: float) -> str:
+    total = int(round(max(0.0, float(seconds))))
+    return f"{total // 60}분 {total % 60:02d}초" if total >= 60 else f"{total}초"
+
+
 # ── 메인 파이프라인 ────────────────────────────────────────────────────
 
-async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None) -> bytes:
-    mode = cfg.get("mode", "shorts")
+async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
+                           meta: dict | None = None) -> bytes:
+    fmt = resolve_format(cfg, overrides)
+    mode = fmt["mode"]
     channel_name = cfg.get("channel_name", "내 유튜브 채널")
     title = cfg.get("title", "제목")
     scenes = [sc for sc in (cfg.get("scenes") or []) if sc]
@@ -509,7 +657,7 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
 
     opts = resolve_options(cfg, overrides)
     fps = opts["fps"]
-    W, H = (1080, 1920) if mode == "shorts" else (1920, 1080)
+    W, H = fmt["width"], fmt["height"]
     total = len(scenes)
     rate_jitter = float(opts["rate_jitter"])
 
@@ -607,6 +755,8 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 total_scenes=total,
                 save_path=overlay,
                 transparent=bool(plan["clips"]),
+                width=W,
+                height=H,
             )
             bounds = vt.frame_bounds(plan["cuts"], plan["frames"], fps)
             segs = vt.segment_frames(bounds)
@@ -647,9 +797,41 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
             final_out,
         ])
         _progress(progress, 1.0, "완성되었습니다!")
+
+        # ── 5) 결과 검증: 길이가 잘렸거나 해상도가 달라졌으면 조용히 넘어가지 않는다 ──
+        info = probe_video(final_out)
+        tolerance = max(0.5, 2.5 / fps)  # 마지막 프레임·AAC 프라이밍 정도의 오차만 허용
+        if info["duration"] <= 0:
+            raise RuntimeError("완성된 파일의 길이를 확인하지 못했습니다. ffmpeg 환경을 확인해 주세요.")
+        if (info["width"], info["height"]) != (W, H):
+            raise RuntimeError(
+                f"출력 해상도가 요청과 다릅니다 (요청 {W}×{H}, 실제 {info['width']}×{info['height']})."
+            )
+        drift = info["duration"] - total_seconds
+        if abs(drift) > tolerance:
+            raise RuntimeError(
+                f"영상 길이가 음성 길이와 맞지 않습니다 (음성 {total_seconds:.2f}초, 영상 {info['duration']:.2f}초). "
+                "결과를 잘라서 올리지 말고 이 오류를 알려 주세요."
+            )
+        if meta is not None:
+            meta.update({
+                "format": fmt["key"],
+                "mode": mode,
+                "width": info["width"],
+                "height": info["height"],
+                "fps": fps,
+                "duration": info["duration"],
+                "audio_duration": round(total_seconds, 3),
+                "scenes": total,
+                "cuts": len(segment_paths),
+                "has_audio": info["has_audio"],
+                "youtube_shorts": vt.will_be_youtube_shorts(info["duration"], info["width"], info["height"]),
+            })
+
         with open(final_out, "rb") as f:
             return f.read()
 
 
-def build_video_sync(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None) -> bytes:
-    return asyncio.run(build_video_bytes(cfg, pixabay_key, progress=progress, overrides=overrides))
+def build_video_sync(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
+                     meta: dict | None = None) -> bytes:
+    return asyncio.run(build_video_bytes(cfg, pixabay_key, progress=progress, overrides=overrides, meta=meta))

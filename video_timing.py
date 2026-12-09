@@ -174,6 +174,76 @@ def segment_frames(bounds: list[int]) -> list[int]:
     return [b - a for a, b in zip(bounds, bounds[1:])]
 
 
+# ── 길이 추정 · 유튜브 분류 판정 ─────────────────────────────────────────
+
+# 유튜브는 '3분 이하 + 세로/정사각' 영상을 업로드 경로와 무관하게 쇼츠로 분류한다.
+YOUTUBE_SHORTS_MAX_SECONDS = 180.0
+
+# 한국어 TTS 실측 근사값(ko-KR-HyunsuMultilingualNeural, rate +0% 기준).
+# rate +4%에서 65자 → 9.10초(7.14자/초)로 측정되어 그 역수를 기본값으로 둔다.
+CHARS_PER_SECOND_KO = 6.7
+
+
+def estimate_speech_seconds(text: str, rate_pct: int = 0, chars_per_second: float = CHARS_PER_SECOND_KO) -> float:
+    """문장 하나를 읽는 데 걸리는 시간을 글자 수로 추정한다(대본 분량 미리보기용)."""
+    chars = len((text or "").strip())
+    if chars == 0:
+        return 0.0
+    cps = max(1.0, float(chars_per_second) * (1.0 + float(rate_pct) / 100.0))
+    return chars / cps
+
+
+def estimate_script(scenes, rate_pct: int = 0, sentence_gap: float = 0.2,
+                    scene_lead: float = 0.1, scene_tail: float = 0.35) -> dict:
+    """대본 전체의 글자 수·문장 수·예상 길이(초)를 계산한다.
+
+    실제 길이는 TTS 합성 뒤 실측값으로 정해지지만, 생성 전에 '3분을 넘는지'를
+    확인할 수 있도록 같은 규칙(문장 단위 + 호흡 + 씬 앞뒤 여유)으로 미리 계산한다.
+    """
+    chars = 0
+    sentence_count = 0
+    seconds = 0.0
+    for sc in scenes or []:
+        if not sc:
+            continue
+        text = (sc.get("narration") or sc.get("subtitle") or "").strip()
+        sents = split_sentences(text) or [text]
+        sents = [s for s in sents if s.strip()]
+        chars += len(text)
+        sentence_count += len(sents)
+        seconds += scene_lead + scene_tail
+        for sent in sents:
+            seconds += estimate_speech_seconds(sent, rate_pct)
+        if len(sents) > 1:
+            seconds += sentence_gap * (len(sents) - 1)
+    return {
+        "chars": chars,
+        "sentences": sentence_count,
+        "scenes": len([s for s in (scenes or []) if s]),
+        "seconds": round(seconds, 2),
+    }
+
+
+def chars_needed_for(seconds: float, rate_pct: int = 0, chars_per_second: float = CHARS_PER_SECOND_KO) -> int:
+    """목표 길이(초)에 필요한 대략적인 글자 수(문장 사이 호흡은 제외한 하한)."""
+    cps = max(1.0, float(chars_per_second) * (1.0 + float(rate_pct) / 100.0))
+    return int(round(max(0.0, float(seconds)) * cps))
+
+
+def will_be_youtube_shorts(seconds: float, width: int, height: int,
+                           limit: float = YOUTUBE_SHORTS_MAX_SECONDS,
+                           margin: float = 2.0) -> bool:
+    """유튜브가 이 파일을 쇼츠로 분류할지 판정한다(세로/정사각 + 3분 이하).
+
+    업로드할 때 '동영상' 메뉴를 골라도, 세로(9:16)·정사각(1:1) 비율에 길이가
+    약 180초 이하이면 유튜브가 자동으로 쇼츠로 돌린다. 가로(16:9)는 해당 없음.
+    실제로 180.01초짜리 파일이 쇼츠로 분류된 사례가 있어 2초 여유(margin)를 두고
+    '위험'으로 본다 — 3분 5초 이상으로 만드는 것을 권장하는 이유다.
+    """
+    vertical_or_square = float(height) >= float(width)
+    return bool(vertical_or_square) and float(seconds) <= float(limit) + float(margin)
+
+
 def parse_percent(value, default: int = 0) -> int:
     """'+8%' / '-3%' / 8 → 정수 퍼센트."""
     if value is None or value == "":
