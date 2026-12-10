@@ -6,6 +6,7 @@
 `python3 tests/test_app_background.py` (약 20~40초)
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -386,6 +387,149 @@ def test_empty_scenes_keeps_script():
     assert not at.exception, at.exception
     assert any("장면이 하나도 없습니다" in e.value for e in at.error)
     assert script_value(at) == text
+
+
+# ── 📂 대본 JSON 파일 업로드 ───────────────────────────────────────────
+UPLOADED_SCRIPT = {
+    "mode": "shorts",
+    "output_name": "uploaded.mp4",
+    "channel_name": "업로드 테스트",
+    "title": "올린 파일로 만든 영상",
+    "scenes": [
+        {"keyword": "sea", "keywords": ["sea"], "heading": "장면 1",
+         "narration": "올린 파일의 대본입니다.", "subtitle": "올린 파일"},
+    ],
+}
+UPLOADER_KEY = "script_upload"
+
+
+def json_bytes(obj: dict) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def upload_script(at: AppTest, name: str, data: bytes, runs: int = 1) -> AppTest:
+    at.file_uploader(key=UPLOADER_KEY).set_value((name, data, "application/json"))
+    for _ in range(runs):
+        at.run()
+    return at
+
+
+def test_upload_widget_accepts_only_json():
+    at = fresh_app(tmp_root())
+    assert not at.exception, at.exception
+    uploader = at.file_uploader(key=UPLOADER_KEY)
+    assert uploader.label == "📂 대본 JSON 파일 불러오기"
+    assert uploader.allowed_type == [".json"], uploader.allowed_type
+    assert "scenes" in script_value(at), "업로드 전에는 예시 대본이 그대로 있어야 합니다"
+
+
+def test_json_upload_fills_script_and_shows_note():
+    at = fresh_app(tmp_root())
+    upload_script(at, "draft.json", json_bytes(UPLOADED_SCRIPT))
+    assert not at.exception, at.exception
+    assert not at.error, [e.value for e in at.error]
+
+    value = script_value(at)
+    assert "올린 파일로 만든 영상" in value, value[:200]
+    assert json.loads(value)["scenes"][0]["narration"] == "올린 파일의 대본입니다."
+    assert any("draft.json" in c.value and "불러왔습니다" in c.value for c in at.caption), \
+        [c.value for c in at.caption]
+
+
+def test_json_upload_applies_only_once_and_keeps_later_edits():
+    """같은 파일이 업로더에 남아 있어도 매 실행마다 다시 덮어쓰지 않는다(무한 rerun 없음)."""
+    at = fresh_app(tmp_root())
+    upload_script(at, "draft.json", json_bytes(UPLOADED_SCRIPT))
+    assert "올린 파일로 만든 영상" in script_value(at)
+
+    at.text_area(key="script_json").set_value("{ 사용자가 직접 고친 대본 }")
+    at.run()
+    at.run()
+    assert not at.exception, at.exception
+    assert script_value(at) == "{ 사용자가 직접 고친 대본 }", script_value(at)
+    # 안내 문구도 한 번만 뜨고 사라져야 한다.
+    assert not any("불러왔습니다" in c.value for c in at.caption), [c.value for c in at.caption]
+
+
+def test_clear_button_after_upload_keeps_script_empty():
+    at = fresh_app(tmp_root())
+    upload_script(at, "draft.json", json_bytes(UPLOADED_SCRIPT))
+    assert "올린 파일로 만든 영상" in script_value(at)
+
+    at.button(key="clear_script").click().run()
+    assert not at.exception, at.exception
+    assert script_value(at) == "", repr(script_value(at))
+
+    # 업로더에 파일이 그대로 남아 있어도 다시 채우지 않는다.
+    at.run()
+    at.run()
+    assert script_value(at) == "", repr(script_value(at))
+
+
+def test_same_file_refills_after_removing_it_from_uploader():
+    at = fresh_app(tmp_root())
+    upload_script(at, "draft.json", json_bytes(UPLOADED_SCRIPT))
+    at.button(key="clear_script").click().run()
+    assert script_value(at) == ""
+
+    at.file_uploader(key=UPLOADER_KEY).clear()
+    at.run()
+    upload_script(at, "draft.json", json_bytes(UPLOADED_SCRIPT))
+    assert "올린 파일로 만든 영상" in script_value(at), script_value(at)[:120]
+
+
+def test_new_file_replaces_previous_script():
+    at = fresh_app(tmp_root())
+    upload_script(at, "draft.json", json_bytes(UPLOADED_SCRIPT))
+
+    second = dict(UPLOADED_SCRIPT, title="두 번째 파일로 만든 영상")
+    upload_script(at, "second.json", json_bytes(second))
+    assert not at.exception, at.exception
+    assert "두 번째 파일로 만든 영상" in script_value(at)
+    assert "올린 파일로 만든 영상" not in script_value(at)
+
+
+def test_broken_utf8_upload_shows_error_and_keeps_script():
+    at = fresh_app(tmp_root())
+    before = script_value(at)
+    upload_script(at, "깨진파일.json", b'{"title": "\xff\xfe\x81"}')
+    assert not at.exception, at.exception
+    assert any("열지 못했습니다" in e.value for e in at.error), [e.value for e in at.error]
+    assert script_value(at) == before, "깨진 파일은 대본을 건드리지 않아야 합니다"
+    assert not any("불러왔습니다" in c.value for c in at.caption)
+
+
+def test_non_json_upload_shows_error_and_keeps_script():
+    at = fresh_app(tmp_root())
+    before = script_value(at)
+    upload_script(at, "메모.json", "JSON이 아닌 그냥 텍스트".encode("utf-8"))
+    assert not at.exception, at.exception
+    assert any("JSON 형식이 아닙니다" in e.value for e in at.error), [e.value for e in at.error]
+    assert script_value(at) == before
+
+
+def test_uploaded_script_can_start_a_job():
+    root = tmp_root()
+    original = ve.build_video_sync
+    ve.build_video_sync = fake_fast_build
+    try:
+        at = fresh_app(root)
+        upload_script(at, "draft.json", json_bytes(UPLOADED_SCRIPT))
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "올린 대본으로 작업이 시작되지 않았습니다"
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        started = store.get(job_id)
+        assert started["status"] == "done", started
+        assert started.get("title") == "올린 파일로 만든 영상", started.get("title")
+    finally:
+        ve.build_video_sync = original
 
 
 # ── 최근 작업 목록 ──────────────────────────────────────────────────────

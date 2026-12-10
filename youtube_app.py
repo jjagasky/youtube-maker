@@ -4,6 +4,7 @@
 - 길이 제한 없음: 대본(음성) 전체 길이가 그대로 영상 길이가 됩니다(180초 잘림 없음)
 - 생성 결과의 실제 길이·해상도를 확인해 보여주고, 유튜브 쇼츠 자동 분류 여부를 경고
 - Pixabay 무료 영상 API 연동: 장면마다 실제 배경 영상을 자동으로 받아 결합
+- 📂 대본 .json 파일 업로드: 새 파일일 때만 한 번 채우고, 깨진 파일은 경고만 띄웁니다
 - 한 장면(STEP) 안에서도 2~3컷 이상으로 잘라 화면이 자주 바뀝니다
 - 음성은 문장 단위로 합성해 실제 오디오 길이에 영상 길이를 1:1로 맞춥니다
 - API 키가 없거나 검색 결과가 없을 때는 다크 그라데이션 카드 배경으로 자동 대체
@@ -13,6 +14,7 @@
   생성 중에도 화면이 잠기지 않아 대본을 고치거나 다른 작업을 볼 수 있습니다.
 """
 
+import hashlib
 import json
 import os
 import threading
@@ -437,6 +439,69 @@ sample_b.button(
     args=(json.dumps(SAMPLE_LONGFORM_JSON, ensure_ascii=False, indent=2),),
 )
 
+# ── 📂 대본 JSON 파일 불러오기 ─────────────────────────────────────────
+# file_uploader는 같은 파일을 계속 들고 있으므로, (이름, 크기, sha1) 서명을 세션에 남겨
+# '새 파일이 올라왔을 때만' 한 번 채운다(무한 st.rerun()·전체 지우기 후 재덮어쓰기 방지).
+# 값은 아래 text_area(key="script_json")가 만들어지기 전에 채우고 rerun으로 넘긴다.
+def _upload_digest(name: str, data: bytes) -> tuple:
+    return (name, len(data), hashlib.sha1(data).hexdigest())
+
+
+def _decode_script_upload(data: bytes) -> tuple:
+    """UTF-8(BOM 허용)로 읽고, 안 되면 윈도우 메모장 기본값(CP949)으로 한 번 더 시도한다."""
+    for encoding in ("utf-8-sig", "cp949"):
+        try:
+            return data.decode(encoding), None
+        except UnicodeDecodeError:
+            continue
+    return None, "UTF-8 텍스트로 읽을 수 없습니다. 메모장에서 'UTF-8'로 저장한 뒤 다시 올려 주세요."
+
+
+uploaded_script = st.file_uploader(
+    "📂 대본 JSON 파일 불러오기",
+    type=["json"],
+    key="script_upload",
+    help="컴퓨터에 저장해 둔 대본 .json 파일을 올리면 아래 대본 칸에 그대로 채워집니다.",
+)
+
+if uploaded_script is None:
+    # 파일을 떼어 내면 서명을 지워, 같은 파일을 다시 올려도 채워지게 한다.
+    st.session_state.pop("_last_uploaded_script_digest", None)
+else:
+    uploaded_bytes = None
+    try:
+        uploaded_bytes = uploaded_script.getvalue()
+    except Exception:  # noqa: BLE001 — 파일 읽기 실패로 앱이 죽지 않게
+        st.error("📂 업로드한 파일을 읽지 못했습니다. 다시 올려 주세요.")
+
+    if uploaded_bytes is not None:
+        digest = _upload_digest(uploaded_script.name, uploaded_bytes)
+        if digest != st.session_state.get("_last_uploaded_script_digest"):
+            # 실패한 파일도 서명을 기록해, 같은 파일로 매 실행마다 다시 시도하지 않게 한다.
+            st.session_state["_last_uploaded_script_digest"] = digest
+            text, decode_error = _decode_script_upload(uploaded_bytes)
+            parse_error = None
+            if text is not None:
+                try:
+                    json.loads(text)
+                except json.JSONDecodeError as exc:
+                    parse_error = exc
+
+            if decode_error:
+                st.error(f"📂 '{uploaded_script.name}' 파일을 열지 못했습니다. {decode_error}")
+            elif parse_error is not None:
+                st.error(
+                    f"📂 '{uploaded_script.name}' 파일이 JSON 형식이 아닙니다 "
+                    f"({parse_error.msg}, {parse_error.lineno}번째 줄). 대본 JSON 파일만 올려 주세요."
+                )
+            else:
+                st.session_state["script_json"] = text
+                st.session_state.pop("_script_clear_note", None)
+                st.session_state["_script_upload_note"] = (
+                    f"📂 '{uploaded_script.name}' 파일에서 대본을 불러왔습니다."
+                )
+                st.rerun()
+
 json_input = st.text_area(
     "대본(JSON)을 붙여넣으세요 (keyword / keywords 항목으로 무료 영상을 자동 검색합니다)",
     height=340,
@@ -445,6 +510,10 @@ json_input = st.text_area(
 
 if st.session_state.pop("_script_clear_note", False):
     st.caption("🧹 대본을 비웠습니다. 다음 대본을 붙여넣으면 바로 시작할 수 있습니다.")
+
+upload_note = st.session_state.pop("_script_upload_note", None)
+if upload_note:
+    st.caption(upload_note)
 
 st.button("🧹 대본 전체 지우기", key="clear_script", use_container_width=True, on_click=clear_script)
 auto_clear_script = st.checkbox(

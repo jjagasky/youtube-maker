@@ -62,6 +62,12 @@ Pixabay 무료 영상 API 키를 넣으면 장면마다 실제 배경 영상이 
   대본 형식이 잘못됐거나(JSON 파싱 오류) 장면이 없어 제작이 시작되지 않았을 때는 대본을 그대로 남겨 오타를 고칠 수 있습니다.
 - 위젯 값을 같은 실행에서 바꾸면 `StreamlitAPIException`이 나므로, 값 변경은 버튼 콜백(`on_click`)과 "다음 실행에서 비우기" 플래그 → `st.rerun()` 패턴으로 처리합니다.
 
+## 대본 JSON 파일 업로드
+
+- 대본 입력칸 위의 **📂 대본 JSON 파일 불러오기**에 `.json` 파일을 올리면 UTF-8(BOM 허용 · CP949 저장 파일도 인식)로 읽어 대본 칸에 그대로 채웁니다.
+- 업로드 파일의 `(이름, 크기, sha1)` 서명을 `st.session_state["_last_uploaded_script_digest"]`에 남겨 **새 파일이 올라왔을 때만 한 번** 채웁니다. 그래서 업로더에 같은 파일이 남아 있어도 무한 `st.rerun()`이 돌지 않고, **🧹 대본 전체 지우기** 뒤에 다시 덮어쓰지도 않습니다. 업로더에서 파일을 떼어 낸 뒤 다시 올리면 새 파일처럼 다시 채웁니다.
+- 깨진 UTF-8이거나 JSON이 아닌 파일은 앱을 죽이지 않고 `st.error`로 알리며, 입력칸의 기존 대본은 그대로 둡니다.
+
 ## 실행 · 배포
 
 ```bash
@@ -78,7 +84,7 @@ python3 tests/test_video_timing.py    # 타이밍 계산
 python3 tests/test_options.py         # 음성 톤·옵션
 python3 tests/test_formats.py         # 포맷·길이 제한 없음·쇼츠 판정·오버레이 크기
 python3 tests/test_jobs.py            # 백그라운드 작업 저장소: 진행률·새로고침 복구·정리 정책
-python3 tests/test_app_background.py  # Streamlit 화면: 작업 생성→진행률→완성 복구·?job= 링크·대본 비우기
+python3 tests/test_app_background.py  # Streamlit 화면: 작업 생성→진행률→완성 복구·?job= 링크·대본 비우기·JSON 파일 업로드
 python3 tests/test_e2e_render.py      # 실제 ffmpeg E2E: 9:16 30초 + 16:9 4분40초(잘림 없음) + 1080p
 ```
 
