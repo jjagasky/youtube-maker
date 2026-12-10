@@ -1,7 +1,26 @@
 # youtube-maker — 유튜브 쇼츠·롱폼 자동 제작기
 
 Streamlit 웹앱 하나로 **9:16 쇼츠**와 **16:9 롱폼** 영상을 대본(JSON)만 넣어 만듭니다.
-Pixabay 무료 영상 API 키를 넣으면 장면마다 실제 배경 영상이 깔리고, 키가 없으면 다크 카드 배경으로 만듭니다.
+Pixabay(또는 Pexels) 무료 영상 API 키를 넣으면 장면마다 실제 배경 영상이 깔리고, 키가 없으면 다크 카드 배경으로 만듭니다.
+
+## API 키 한 번만 저장하기 (매번 붙여넣지 않기)
+
+키를 코드에 넣을 필요 없이 **Streamlit Secrets**에 한 번만 저장해 두면 입력창이 비어 있어도 자동으로 씁니다.
+
+1. Streamlit Cloud에서 앱을 열고 오른쪽 아래 **Manage app → Settings → Secrets**로 들어갑니다.
+2. 아래처럼 저장합니다(값은 본인 키로).
+
+   ```toml
+   PIXABAY_API_KEY = "pixabay에서_복사한_키"
+   PEXELS_API_KEY = "pexels_키가_있을_때만"
+   ```
+
+3. 저장하면 앱이 다시 시작되고, 키 입력창 아래에 **✅ 저장된 Secrets 키를 사용 중입니다**가 표시됩니다.
+   - 입력창에 새 키를 넣으면 그 키가 저장된 키를 **덮어씁니다**(그 세션에서만).
+   - 로컬 실행 시에는 `os.environ`도 됩니다: `export PIXABAY_API_KEY=...`
+   - `secrets.toml`이 없거나 값이 비어 있어도 오류가 나지 않고 카드 배경으로 동작합니다.
+
+> **Pexels 안내(2026-12 현재)**: Pexels는 신규 API 키 발급을 전면 중단했습니다("New API key issuance is currently paused" — https://www.pexels.com/api/). 이미 키가 있는 경우에만 Pexels를 쓸 수 있고, 두 키가 모두 있으면 장면마다 두 곳을 번갈아 가져옵니다.
 
 ## 영상 포맷
 
@@ -84,7 +103,9 @@ python3 tests/test_video_timing.py    # 타이밍 계산
 python3 tests/test_options.py         # 음성 톤·옵션
 python3 tests/test_formats.py         # 포맷·길이 제한 없음·쇼츠 판정·오버레이 크기
 python3 tests/test_jobs.py            # 백그라운드 작업 저장소: 진행률·새로고침 복구·정리 정책
-python3 tests/test_app_background.py  # Streamlit 화면: 작업 생성→진행률→완성 복구·?job= 링크·대본 비우기·JSON 파일 업로드
+python3 tests/test_app_background.py  # Streamlit 화면: 작업 생성→진행률→완성 복구·?job= 링크·대본 비우기·JSON 파일 업로드·저장된 키 사용
+python3 tests/test_keys.py            # API 키 해석: Secrets → 환경변수, secrets 파일이 없어도 예외 없음
+python3 tests/test_sources.py         # 배경 영상 소스: Pixabay·Pexels 교차/단독/없음, 응답 파싱
 python3 tests/test_e2e_render.py      # 실제 ffmpeg E2E: 9:16 30초 + 16:9 4분40초(잘림 없음) + 1080p
 ```
 

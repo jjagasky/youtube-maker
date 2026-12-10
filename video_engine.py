@@ -364,9 +364,12 @@ def scene_sentences(scene: dict) -> list[str]:
     return vt.split_sentences(text) or [text]
 
 
-# ── Pixabay ────────────────────────────────────────────────────────────
+# ── 스톡 영상 (Pixabay · Pexels) ───────────────────────────────────────
+# 두 곳 모두 키가 있으면 장면마다 번갈아 가져와 영상 선택 폭을 넓히고,
+# 한 곳만 있으면 그 곳만 쓰고, 둘 다 없거나 실패하면 카드 배경으로 떨어진다.
 
 PIXABAY_API = "https://pixabay.com/api/videos/"
+PEXELS_API = "https://api.pexels.com/videos/search"
 
 
 def search_pixabay_videos(keyword: str, api_key: str, per_page: int = 20) -> list[dict]:
@@ -401,6 +404,48 @@ def search_pixabay_videos(keyword: str, api_key: str, per_page: int = 20) -> lis
             "id": hit.get("id"),
             "url": url,
             "duration": float(hit.get("duration") or 0),
+            "source": "pixabay",
+        })
+    return out
+
+
+def _pick_pexels_file(files: list[dict]) -> str | None:
+    """Pexels video_files 중 mp4 하나를 고른다(합성 속도 위해 1280폭에 가까운 것)."""
+    mp4s = [f for f in (files or []) if f.get("file_type") == "video/mp4" and f.get("link")]
+    if not mp4s:
+        return None
+    mp4s.sort(key=lambda f: (abs(int(f.get("width") or 0) - 1280), int(f.get("width") or 0)))
+    return mp4s[0]["link"]
+
+
+def search_pexels_videos(keyword: str, api_key: str, per_page: int = 20,
+                         orientation: str | None = None) -> list[dict]:
+    """Pexels Video Search API. 키가 없거나 실패하면 빈 목록(예외를 밖으로 던지지 않는다)."""
+    if not api_key or not keyword:
+        return []
+    params: dict = {"query": keyword.strip(), "per_page": per_page, "size": "medium"}
+    if orientation in ("portrait", "landscape", "square"):
+        params["orientation"] = orientation
+    headers = {"Authorization": (api_key or "").strip()}
+    try:
+        resp = requests.get(PEXELS_API, params=params, headers=headers, timeout=12)
+        if resp.status_code != 200:
+            return []
+        videos = resp.json().get("videos", []) or []
+    except Exception:
+        return []
+
+    out = []
+    for vid in videos:
+        url = _pick_pexels_file(vid.get("video_files") or [])
+        if not url:
+            continue
+        out.append({
+            # Pixabay id와 섞이지 않게 접두사를 붙인다(used_ids 공유).
+            "id": f"px{vid.get('id')}",
+            "url": url,
+            "duration": float(vid.get("duration") or 0),
+            "source": "pexels",
         })
     return out
 
@@ -424,9 +469,28 @@ def download_file(url: str, path: str, timeout: int = 30) -> bool:
         return False
 
 
+def _merge_sources(q: str, pixabay_key: str, pexels_key: str, orientation: str,
+                   need_dur: float) -> list[dict]:
+    """한 검색어로 Pixabay·Pexels 결과를 받아, 길이가 충분한 것부터 교차로 섞는다."""
+    lists = []
+    if pixabay_key:
+        lists.append(search_pixabay_videos(q, pixabay_key))
+    if pexels_key:
+        lists.append(search_pexels_videos(q, pexels_key, orientation=orientation))
+    for lst in lists:
+        lst.sort(key=lambda c: (0 if c["duration"] >= need_dur else 1, -c["duration"]))
+    merged: list[dict] = []
+    for i in range(max((len(lst) for lst in lists), default=0)):
+        for lst in lists:
+            if i < len(lst):
+                merged.append(lst[i])
+    return merged
+
+
 def collect_scene_clips(api_key, keywords, need, need_dur, used_ids, workdir, prefix,
-                        pool: list[dict] | None = None) -> list[dict]:
-    """한 씬에서 쓸 '서로 다른' Pixabay 클립을 need개 모은다.
+                        pool: list[dict] | None = None, pexels_key: str = "",
+                        orientation: str = "portrait") -> list[dict]:
+    """한 씬에서 쓸 '서로 다른' 스톡 클립을 need개 모은다(Pixabay + 선택적 Pexels).
 
     반환: [{"path": ..., "duration": ...}] — 부족하면 있는 만큼만(호출부에서 순환 사용).
     검색 결과가 하나도 없으면 pool(이미 받아 둔 다른 씬의 클립)에서 골라 카드 배경으로
@@ -442,10 +506,7 @@ def collect_scene_clips(api_key, keywords, need, need_dur, used_ids, workdir, pr
     for q in queries:
         if len(picked) >= need:
             break
-        candidates = sorted(
-            search_pixabay_videos(q, api_key),
-            key=lambda c: (0 if c["duration"] >= need_dur else 1, -c["duration"]),
-        )
+        candidates = _merge_sources(q, api_key, pexels_key, orientation, need_dur)
         for cand in candidates:
             if len(picked) >= need:
                 break
@@ -647,7 +708,8 @@ def format_seconds(seconds: float) -> str:
 # ── 메인 파이프라인 ────────────────────────────────────────────────────
 
 async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
-                           meta: dict | None = None, output_path: str | None = None) -> bytes:
+                           meta: dict | None = None, output_path: str | None = None,
+                           pexels_key: str = "") -> bytes:
     """영상 한 편을 만든다.
 
     output_path를 주면 완성 파일을 그 경로로 복사하고 **빈 bytes**를 돌려준다
@@ -665,6 +727,7 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
     opts = resolve_options(cfg, overrides)
     fps = opts["fps"]
     W, H = fmt["width"], fmt["height"]
+    orientation = "portrait" if mode == "shorts" else "landscape"
     total = len(scenes)
     rate_jitter = float(opts["rate_jitter"])
 
@@ -739,7 +802,8 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
             longest = max((e - s for s, e in cuts), default=dur)
             _progress(progress, 0.46 + 0.28 * idx / total, f"장면 {idx + 1} 배경 클립 {len(cuts)}컷 준비 중...")
             clips = collect_scene_clips(
-                pixabay_key, keywords, len(cuts), longest, used_ids, tmpdir, f"bg{idx}", pool=pool
+                pixabay_key, keywords, len(cuts), longest, used_ids, tmpdir, f"bg{idx}", pool=pool,
+                pexels_key=pexels_key, orientation=orientation,
             )
             pool.extend(c for c in clips if c["path"] not in {p["path"] for p in pool})
             plans.append({"scene": sc, "cuts": cuts, "clips": clips, "frames": sa["frames"]})
@@ -847,9 +911,10 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
 
 
 def build_video_sync(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
-                     meta: dict | None = None, output_path: str | None = None) -> bytes:
+                     meta: dict | None = None, output_path: str | None = None,
+                     pexels_key: str = "") -> bytes:
     """build_video_bytes의 동기 버전(스레드에서 그대로 호출 가능)."""
     return asyncio.run(
         build_video_bytes(cfg, pixabay_key, progress=progress, overrides=overrides, meta=meta,
-                          output_path=output_path)
+                          output_path=output_path, pexels_key=pexels_key)
     )

@@ -1,9 +1,12 @@
 """
-모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v5 (Pixabay 무료 영상 연동)
+모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v5 (Pixabay · Pexels 무료 영상 연동)
 - 출력 포맷 선택: 📱 쇼츠(9:16 세로 1080×1920) / 🖥️ 롱폼(16:9 가로 1280×720·1920×1080)
 - 길이 제한 없음: 대본(음성) 전체 길이가 그대로 영상 길이가 됩니다(180초 잘림 없음)
 - 생성 결과의 실제 길이·해상도를 확인해 보여주고, 유튜브 쇼츠 자동 분류 여부를 경고
 - Pixabay 무료 영상 API 연동: 장면마다 실제 배경 영상을 자동으로 받아 결합
+- Pexels 영상 검색도 지원(키가 있을 때만): 두 키가 모두 있으면 한 장면씩 번갈아 가져옵니다
+- 🔑 API 키는 Streamlit Secrets(PIXABAY_API_KEY · PEXELS_API_KEY)나 환경변수에 저장해 두면
+  입력창 없이 자동으로 사용합니다(입력창에 새 키를 넣으면 그 키가 우선).
 - 📂 대본 .json 파일 업로드: 새 파일일 때만 한 번 채우고, 깨진 파일은 경고만 띄웁니다
 - 한 장면(STEP) 안에서도 2~3컷 이상으로 잘라 화면이 자주 바뀝니다
 - 음성은 문장 단위로 합성해 실제 오디오 길이에 영상 길이를 1:1로 맞춥니다
@@ -24,6 +27,7 @@ import streamlit as st
 
 import jobs as jm
 import video_engine as ve
+from api_keys import resolve_api_key, saved_secret
 
 st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v5", page_icon="🎬", layout="centered")
 
@@ -67,6 +71,13 @@ def qp_set(name: str, value: str) -> None:
             pass
 
 
+# ── API 키: Streamlit Secrets → 환경변수 순서로 자동으로 읽는다 ─────────────
+# 공개 저장소이므로 키를 코드에 적지 않는다. Streamlit Cloud의
+# Manage app → Settings → Secrets에 PIXABAY_API_KEY / PEXELS_API_KEY를 한 번만
+# 넣어 두면, 입력창이 비어 있어도 그 키를 그대로 쓴다.
+# 실제 해석은 api_keys.py (secrets·환경변수·입력 우선순위)에 있습니다.
+
+
 def fragment(run_every):
     """Streamlit 버전에 맞는 fragment 데코레이터(1.37+ st.fragment / 이전 experimental_fragment)."""
     maker = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
@@ -89,7 +100,7 @@ def load_output(path: str, size: int, mtime: float) -> bytes | None:
 
 
 def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
-                  overrides: dict, output_name: str) -> None:
+                  overrides: dict, output_name: str, pexels_key: str = "") -> None:
     """작업 스레드 본체 — Streamlit API를 호출하지 않고 저장소만 갱신한다."""
     store.mark_running(job_id)
     out_path = store.output_path(job_id, output_name)
@@ -100,7 +111,7 @@ def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
     try:
         meta: dict = {}
         ve.build_video_sync(cfg, pixabay_key, progress=report, overrides=overrides,
-                            meta=meta, output_path=out_path)
+                            meta=meta, output_path=out_path, pexels_key=pexels_key)
         store.finish(job_id, out_path, meta)
     except Exception as e:  # noqa: BLE001 — 어떤 예외든 화면에 남긴다
         detail = str(e).strip() or type(e).__name__
@@ -271,7 +282,7 @@ SAMPLE_LONGFORM_JSON = {
 }
 
 st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v5")
-st.caption("Pixabay 무료 API 키를 입력하면 장면마다 실제 배경 영상이 깔립니다. "
+st.caption("Pixabay · Pexels 무료 API 키(Streamlit Secrets에 저장 가능)를 쓰면 장면마다 실제 배경 영상이 깔립니다. "
            "쇼츠(9:16)와 롱폼(16:9)을 골라 만들 수 있고, 길이는 대본 분량 그대로 나옵니다.")
 
 # ── 0) 진행 중 · 최근 작업 패널 ─────────────────────────────────────────
@@ -373,11 +384,38 @@ fmt = ve.FORMATS[format_key]
 st.caption(f"출력: **{fmt['width']}×{fmt['height']} · 30fps** · 길이 제한 없음 "
            f"(대본·음성 전체 길이가 그대로 영상 길이가 됩니다)")
 
-pixabay_key = st.text_input(
-    "Pixabay 무료 API 키 (선택 사항 — 비워두면 깔끔한 카드 배경으로 제작)",
+pixabay_saved = saved_secret("PIXABAY_API_KEY")
+pexels_saved = saved_secret("PEXELS_API_KEY")
+
+st.markdown("**🎞️ 배경 영상 API 키** (선택 사항)")
+pixabay_typed = st.text_input(
+    "Pixabay 무료 API 키",
     type="password",
-    help="pixabay.com/api/docs/ 에서 로그인하면 바로 보이는 API 키를 붙여넣으세요.",
+    key="pixabay_key_input",
+    help="pixabay.com/api/docs/ 에서 로그인하면 바로 보이는 키를 붙여넣으세요. "
+         "Streamlit Secrets에 PIXABAY_API_KEY로 저장해 두면 입력하지 않아도 됩니다.",
 )
+if pixabay_saved:
+    st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — PIXABAY_API_KEY")
+
+pexels_typed = st.text_input(
+    "Pexels 무료 API 키 (이미 키가 있는 경우만)",
+    type="password",
+    key="pexels_key_input",
+    help="Pexels는 현재 신규 API 키 발급을 중단했습니다(pexels.com/api 안내). "
+         "이미 키가 있거나 나중에 발급이 재개되면 여기에 넣거나 Secrets에 PEXELS_API_KEY로 저장하세요.",
+)
+if pexels_saved:
+    st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — PEXELS_API_KEY")
+
+pixabay_key = resolve_api_key(pixabay_typed, pixabay_saved)
+pexels_key = resolve_api_key(pexels_typed, pexels_saved)
+if pixabay_key and pexels_key:
+    st.caption("Pixabay·Pexels 키가 모두 있어 장면마다 두 곳의 클립을 번갈아 가져옵니다.")
+elif pixabay_key or pexels_key:
+    st.caption(f"{('Pixabay' if pixabay_key else 'Pexels')} 키로 배경 영상을 가져옵니다.")
+else:
+    st.caption("키가 없으면 깔끔한 카드 배경으로 제작됩니다.")
 
 with st.expander("🎙️ 음성 톤 설정 (기본: 차분한 중저음)", expanded=False):
     tone = st.selectbox("톤 프리셋", list(ve.TONE_PRESETS.keys()), index=0)
@@ -598,8 +636,8 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
         qp_set("job", job["id"])
         thread = threading.Thread(
             target=run_video_job,
-            args=(store, job["id"], parsed_cfg, (pixabay_key or "").strip(), dict(overrides),
-                  job["output_name"]),
+            args=(store, job["id"], parsed_cfg, pixabay_key, dict(overrides),
+                  job["output_name"], pexels_key),
             name=f"ytm-{job['id']}",
             daemon=True,
         )

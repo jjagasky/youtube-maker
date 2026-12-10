@@ -191,7 +191,7 @@ def test_generate_button_starts_background_job_and_finishes():
     original = ve.build_video_sync
     calls = []
 
-    def fake_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None):
+    def fake_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key=""):
         calls.append({"title": cfg.get("title"), "format": (overrides or {}).get("format"),
                       "output_path": output_path})
         if progress:
@@ -246,7 +246,7 @@ def test_generate_failure_is_shown_in_panel():
     root = tmp_root()
     original = ve.build_video_sync
 
-    def failing_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None):
+    def failing_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key=""):
         if progress:
             progress(0.1, "장면 1/1 음성 합성 중...")
         raise RuntimeError("장면 1 음성 합성에 실패했습니다.")
@@ -277,7 +277,7 @@ def script_value(at: AppTest) -> str:
     return at.text_area(key="script_json").value
 
 
-def fake_fast_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None):
+def fake_fast_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key=""):
     """TTS·ffmpeg 없이 바로 끝나는 가짜 렌더(자동 비우기 흐름 확인용)."""
     if progress:
         progress(0.5, "장면 1/1 렌더링...")
@@ -530,6 +530,105 @@ def test_uploaded_script_can_start_a_job():
         assert started.get("title") == "올린 파일로 만든 영상", started.get("title")
     finally:
         ve.build_video_sync = original
+
+
+# ── 저장된 API 키(Secrets·환경변수) 자동 사용 ──────────────────────────
+
+def test_saved_env_keys_are_used_without_typing():
+    """PIXABAY_API_KEY·PEXELS_API_KEY가 저장돼 있으면 입력창이 비어 있어도 그 키를 쓴다."""
+    root = tmp_root()
+    original = ve.build_video_sync
+    seen = {}
+
+    def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
+                      output_path=None, pexels_key=""):
+        seen["pixabay"] = pixabay_key
+        seen["pexels"] = pexels_key
+        make_tiny_mp4(output_path)
+        meta.update({"duration": 12.0, "width": 1080, "height": 1920, "scenes": 1, "cuts": 2,
+                     "audio_duration": 12.0, "has_audio": True, "youtube_shorts": True})
+        return b""
+
+    os.environ["PIXABAY_API_KEY"] = "env-pixabay-key"
+    os.environ["PEXELS_API_KEY"] = "env-pexels-key"
+    ve.build_video_sync = capture_build
+    try:
+        at = fresh_app(root, session={
+            "script_json": json.dumps(SMALL_SCRIPT, ensure_ascii=False)})
+        assert not at.exception, at.exception
+        caps = "\n".join(c.value for c in at.caption)
+        assert caps.count("저장된 Secrets 키를 사용 중입니다") == 2, caps
+        assert at.text_input(key="pixabay_key_input").value == ""
+
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "작업이 시작되지 않았습니다"
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        assert store.get(job_id)["status"] == "done", store.get(job_id)
+    finally:
+        ve.build_video_sync = original
+        os.environ.pop("PIXABAY_API_KEY", None)
+        os.environ.pop("PEXELS_API_KEY", None)
+
+    assert seen.get("pixabay") == "env-pixabay-key", seen
+    assert seen.get("pexels") == "env-pexels-key", seen
+
+
+def test_typed_key_overrides_saved_key():
+    root = tmp_root()
+    original = ve.build_video_sync
+    seen = {}
+
+    def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
+                      output_path=None, pexels_key=""):
+        seen["pixabay"] = pixabay_key
+        make_tiny_mp4(output_path)
+        meta.update({"duration": 12.0, "width": 1080, "height": 1920, "scenes": 1, "cuts": 2,
+                     "audio_duration": 12.0, "has_audio": True, "youtube_shorts": True})
+        return b""
+
+    os.environ["PIXABAY_API_KEY"] = "env-pixabay-key"
+    ve.build_video_sync = capture_build
+    try:
+        at = fresh_app(root, session={
+            "script_json": json.dumps(SMALL_SCRIPT, ensure_ascii=False)})
+        at.text_input(key="pixabay_key_input").input("  typed-key  ").run()
+        assert not at.exception, at.exception
+        assert any("저장된 Secrets 키를 사용 중입니다" in c.value for c in at.caption)
+
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "작업이 시작되지 않았습니다"
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        assert store.get(job_id)["status"] == "done", store.get(job_id)
+    finally:
+        ve.build_video_sync = original
+        os.environ.pop("PIXABAY_API_KEY", None)
+
+    assert seen.get("pixabay") == "typed-key", "입력창에 넣은 키가 저장된 키를 덮어써야 합니다"
+
+
+def test_no_saved_key_shows_no_caption_and_uses_empty_key():
+    os.environ.pop("PIXABAY_API_KEY", None)
+    os.environ.pop("PEXELS_API_KEY", None)
+    at = fresh_app(tmp_root(), session={
+        "script_json": json.dumps(SMALL_SCRIPT, ensure_ascii=False)})
+    assert not at.exception, at.exception
+    caps = "\n".join(c.value for c in at.caption)
+    assert "저장된 Secrets 키를 사용 중입니다" not in caps
+    assert "키가 없으면 깔끔한 카드 배경으로 제작됩니다" in caps
 
 
 # ── 최근 작업 목록 ──────────────────────────────────────────────────────
