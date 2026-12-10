@@ -41,6 +41,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import wave
@@ -646,7 +647,13 @@ def format_seconds(seconds: float) -> str:
 # ── 메인 파이프라인 ────────────────────────────────────────────────────
 
 async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
-                           meta: dict | None = None) -> bytes:
+                           meta: dict | None = None, output_path: str | None = None) -> bytes:
+    """영상 한 편을 만든다.
+
+    output_path를 주면 완성 파일을 그 경로로 복사하고 **빈 bytes**를 돌려준다
+    (백그라운드 작업처럼 파일만 있으면 되는 경우 메모리에 MP4를 올리지 않는다).
+    주지 않으면 지금까지처럼 파일 전체를 bytes로 돌려준다.
+    """
     fmt = resolve_format(cfg, overrides)
     mode = fmt["mode"]
     channel_name = cfg.get("channel_name", "내 유튜브 채널")
@@ -816,6 +823,7 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
         if meta is not None:
             meta.update({
                 "format": fmt["key"],
+                "format_label": fmt["label"],
                 "mode": mode,
                 "width": info["width"],
                 "height": info["height"],
@@ -828,10 +836,20 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 "youtube_shorts": vt.will_be_youtube_shorts(info["duration"], info["width"], info["height"]),
             })
 
+        if output_path:
+            dst = Path(output_path)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(final_out, dst)
+            return b""
+
         with open(final_out, "rb") as f:
             return f.read()
 
 
 def build_video_sync(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
-                     meta: dict | None = None) -> bytes:
-    return asyncio.run(build_video_bytes(cfg, pixabay_key, progress=progress, overrides=overrides, meta=meta))
+                     meta: dict | None = None, output_path: str | None = None) -> bytes:
+    """build_video_bytes의 동기 버전(스레드에서 그대로 호출 가능)."""
+    return asyncio.run(
+        build_video_bytes(cfg, pixabay_key, progress=progress, overrides=overrides, meta=meta,
+                          output_path=output_path)
+    )

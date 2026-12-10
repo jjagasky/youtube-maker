@@ -1,5 +1,5 @@
 """
-모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v4 (Pixabay 무료 영상 연동)
+모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v5 (Pixabay 무료 영상 연동)
 - 출력 포맷 선택: 📱 쇼츠(9:16 세로 1080×1920) / 🖥️ 롱폼(16:9 가로 1280×720·1920×1080)
 - 길이 제한 없음: 대본(음성) 전체 길이가 그대로 영상 길이가 됩니다(180초 잘림 없음)
 - 생성 결과의 실제 길이·해상도를 확인해 보여주고, 유튜브 쇼츠 자동 분류 여부를 경고
@@ -7,16 +7,168 @@
 - 한 장면(STEP) 안에서도 2~3컷 이상으로 잘라 화면이 자주 바뀝니다
 - 음성은 문장 단위로 합성해 실제 오디오 길이에 영상 길이를 1:1로 맞춥니다
 - API 키가 없거나 검색 결과가 없을 때는 다크 그라데이션 카드 배경으로 자동 대체
+- [v5] 영상 생성은 백그라운드 스레드로 돌립니다. 작업 ID를 발급해 `/tmp/ytm_jobs/{job_id}/`에
+  상태·진행률·완성 MP4를 남기므로, 폰에서 다른 앱을 보다 돌아오거나 새로고침해도
+  `?job=<id>`와 최근 작업 목록에서 진행률·미리보기·다운로드 버튼을 그대로 다시 볼 수 있습니다.
+  생성 중에도 화면이 잠기지 않아 대본을 고치거나 다른 작업을 볼 수 있습니다.
 """
 
 import json
+import os
+import threading
+import time
 
 import streamlit as st
 
+import jobs as jm
 import video_engine as ve
 
-st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v4", page_icon="🎬", layout="centered")
+st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v5", page_icon="🎬", layout="centered")
 
+
+# ── 0) 백그라운드 작업 저장소 · 패널 ─────────────────────────────────────
+JOB_POLL_SECONDS = 1.5  # 실행 중일 때 진행률 자동 갱신 주기
+STATUS_ICON = {jm.STATUS_QUEUED: "⏳", jm.STATUS_RUNNING: "🎬", jm.STATUS_DONE: "✅", jm.STATUS_ERROR: "⚠️"}
+STATUS_TEXT = {jm.STATUS_QUEUED: "대기 중", jm.STATUS_RUNNING: "영상 만드는 중",
+               jm.STATUS_DONE: "완성", jm.STATUS_ERROR: "오류"}
+
+
+@st.cache_resource(show_spinner=False)
+def get_job_store() -> jm.JobStore:
+    """앱 프로세스 하나에 저장소 하나(모든 세션 공유). 시작할 때 오래된 작업을 정리한다."""
+    store = jm.JobStore()
+    try:
+        store.cleanup()
+    except Exception:
+        pass
+    return store
+
+
+def qp_get(name: str):
+    try:
+        return st.query_params.get(name)
+    except Exception:
+        try:
+            v = st.experimental_get_query_params().get(name)
+            return v[0] if isinstance(v, list) and v else v
+        except Exception:
+            return None
+
+
+def qp_set(name: str, value: str) -> None:
+    try:
+        st.query_params[name] = value
+    except Exception:
+        try:
+            st.experimental_set_query_params(**{name: value})
+        except Exception:
+            pass
+
+
+def fragment(run_every):
+    """Streamlit 버전에 맞는 fragment 데코레이터(1.37+ st.fragment / 이전 experimental_fragment)."""
+    maker = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
+    if maker is None or run_every is None:
+        return lambda fn: fn
+    try:
+        return maker(run_every=run_every)
+    except TypeError:
+        return maker()
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def load_output(path: str, size: int, mtime: float) -> bytes | None:
+    """완성 MP4를 읽는다(경로·크기·수정시각이 같으면 캐시 재사용)."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
+                  overrides: dict, output_name: str) -> None:
+    """작업 스레드 본체 — Streamlit API를 호출하지 않고 저장소만 갱신한다."""
+    store.mark_running(job_id)
+    out_path = store.output_path(job_id, output_name)
+
+    def report(frac, text):
+        store.update_progress(job_id, frac, text)
+
+    try:
+        meta: dict = {}
+        ve.build_video_sync(cfg, pixabay_key, progress=report, overrides=overrides,
+                            meta=meta, output_path=out_path)
+        store.finish(job_id, out_path, meta)
+    except Exception as e:  # noqa: BLE001 — 어떤 예외든 화면에 남긴다
+        detail = str(e).strip() or type(e).__name__
+        store.fail(job_id, detail)
+
+
+def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> None:
+    """작업 상태 카드 — 진행률 · 완성 MP4 미리보기 · 다운로드 버튼."""
+    status = job.get("status", jm.STATUS_QUEUED)
+    icon = STATUS_ICON.get(status, "•")
+    label = STATUS_TEXT.get(status, status)
+    created = time.strftime("%H:%M:%S", time.localtime(float(job.get("created_at") or 0)))
+
+    st.markdown(f"### {icon} {label} · {job.get('title') or '제목 없음'}")
+    bits = [f"작업 `{job['id']}`", created, job.get("format_label") or jm.format_label(job.get("format"))]
+    st.caption(" · ".join(str(b) for b in bits if b))
+
+    if status in jm.ACTIVE_STATUSES:
+        st.progress(max(0.0, min(1.0, float(job.get("progress") or 0.0))),
+                    text=job.get("message") or "영상 생성 중...")
+        started = job.get("started_at") or job.get("created_at") or time.time()
+        st.caption(f"경과 {ve.format_seconds(max(0.0, time.time() - float(started)))} · "
+                   "이 화면을 닫거나 새로고침해도 작업은 계속 됩니다.")
+    elif status == jm.STATUS_ERROR:
+        st.error(f"영상 생성에 실패했습니다.\n\n{job.get('error') or '알 수 없는 오류'}")
+        st.caption("대본(JSON) 형식과 음성 설정을 확인한 뒤 다시 시도해 주세요. "
+                   "같은 오류가 반복되면 알려 주세요.")
+
+    if status == jm.STATUS_DONE:
+        meta = job.get("meta") or {}
+        out_path = job.get("output_path")
+        size = int(job.get("output_size") or 0)
+        mtime = 0.0
+        try:
+            mtime = os.path.getmtime(out_path) if out_path else 0.0
+        except OSError:
+            mtime = 0.0
+        data = load_output(out_path, size, mtime) if out_path else None
+
+        if data is None:
+            st.warning("완성 파일을 찾지 못했습니다(임시 폴더가 정리됐을 수 있습니다). 다시 만들어 주세요.")
+        else:
+            st.video(data)
+            dur = meta.get("duration")
+            wh = f"{meta.get('width')}×{meta.get('height')}" if meta.get("width") else ""
+            st.success(
+                f"완성! **{wh} · {ve.format_seconds(dur) if dur else '-'}** · "
+                f"장면 {meta.get('scenes', '-')}개 / 컷 {meta.get('cuts', '-')}개 · "
+                f"{size / (1024 * 1024):.1f}MB"
+            )
+            for w in job.get("warnings") or []:
+                st.warning(w)
+            if not (job.get("warnings") or []) and meta.get("duration"):
+                st.caption("가로(16:9) 영상이라 유튜브에 일반 동영상으로 올라갑니다.")
+            st.download_button(
+                label="⬇️ MP4 파일 다운로드",
+                data=data,
+                file_name=job.get("output_name") or "video.mp4",
+                mime="video/mp4",
+                use_container_width=True,
+                key=f"dl_{job['id']}",
+            )
+            st.caption("작업 파일은 서버에 2시간까지만 보관됩니다. 지금 다운로드해 두세요.")
+
+    if is_current and status in jm.ACTIVE_STATUSES:
+        if st.button("🔄 상태 확인", use_container_width=True, key=f"check_{job['id']}"):
+            st.rerun()
+
+
+# ── 샘플 대본 ──────────────────────────────────────────────────────────
 SAMPLE_JSON = {
     "mode": "shorts",
     "output_name": "brain_doorway_video.mp4",
@@ -116,9 +268,81 @@ SAMPLE_LONGFORM_JSON = {
     ],
 }
 
-st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v4")
+st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v5")
 st.caption("Pixabay 무료 API 키를 입력하면 장면마다 실제 배경 영상이 깔립니다. "
            "쇼츠(9:16)와 롱폼(16:9)을 골라 만들 수 있고, 길이는 대본 분량 그대로 나옵니다.")
+
+# ── 0) 진행 중 · 최근 작업 패널 ─────────────────────────────────────────
+# 영상 생성은 백그라운드 스레드가 맡고, 화면은 저장소(job.json)를 읽어 그린다.
+# → 새로고침·?job=<id> 재방문·폰에서 다른 앱 보고 돌아와도 진행률과 완성 파일이 그대로 보인다.
+store = get_job_store()
+
+if "active_job_id" not in st.session_state:
+    st.session_state["active_job_id"] = None
+
+param_job = qp_get("job")
+if param_job:
+    param_job = str(param_job)
+    if store.get(param_job) is not None:
+        st.session_state["active_job_id"] = param_job
+    else:
+        st.session_state["active_job_id"] = None
+
+current_job_id = st.session_state.get("active_job_id")
+current_job = store.get(current_job_id) if current_job_id else None
+if current_job is None:
+    current_job_id = None
+    st.session_state["active_job_id"] = None
+
+if current_job:
+    if current_job["status"] in jm.ACTIVE_STATUSES:
+        # 실행 중에만 자동 갱신(1.5초). 끝나는 순간엔 한 번만 전체 재실행해 정적 패널로 바꾼다.
+        @fragment(JOB_POLL_SECONDS)
+        def _live_job_panel():
+            job_now = store.get(current_job_id)
+            if job_now is None:
+                st.info("작업 정보를 찾지 못했습니다.")
+                return
+            render_job_panel(store, job_now)
+            if job_now["status"] not in jm.ACTIVE_STATUSES:
+                st.rerun()
+
+        _live_job_panel()
+    else:
+        render_job_panel(store, current_job)
+
+    if st.button("✖ 이 작업 닫기", key="close_job", use_container_width=True):
+        st.session_state["active_job_id"] = None
+        try:
+            del st.query_params["job"]
+        except Exception:
+            pass
+        st.rerun()
+    st.divider()
+
+# 최근 작업 목록 — /tmp/ytm_jobs/ 기준 최신 5건
+recent_jobs = store.recent(limit=jm.DEFAULT_KEEP)
+with st.expander(f"🗂 최근 작업 {len(recent_jobs)}건 (최대 {jm.DEFAULT_KEEP}건 보관)",
+                 expanded=current_job is None and bool(recent_jobs)):
+    if not recent_jobs:
+        st.caption("아직 만든 작업이 없습니다.")
+    for j in recent_jobs:
+        icon = STATUS_ICON.get(j.get("status"), "•")
+        state = STATUS_TEXT.get(j.get("status"), j.get("status", ""))
+        when = time.strftime("%m-%d %H:%M", time.localtime(float(j.get("created_at") or 0)))
+        is_now = current_job_id == j["id"]
+        row_l, row_r = st.columns([4, 1])
+        row_l.markdown(
+            f"{icon} **{j.get('title') or '제목 없음'}**"
+            f"{'  ← 지금 보는 중' if is_now else ''}  \n"
+            f"{when} · {state} · {j.get('format_label') or ''}"
+        )
+        if not is_now and row_r.button("보기", key=f"open_{j['id']}", use_container_width=True):
+            st.session_state["active_job_id"] = j["id"]
+            qp_set("job", j["id"])
+            st.rerun()
+    if st.button("🔄 목록 새로고침", key="refresh_job_list", use_container_width=True):
+        st.rerun()
 
 # ── 1) 영상 포맷 ────────────────────────────────────────────────────────
 SHORTS_LABEL = "📱 쇼츠 (9:16 세로)"
@@ -205,6 +429,7 @@ if preset is not None:
 
 # ── 3) 대본 분량 미리보기 ───────────────────────────────────────────────
 parsed_cfg = None
+stats = None
 try:
     parsed_cfg = json.loads(json_input)
 except json.JSONDecodeError:
@@ -241,41 +466,54 @@ if isinstance(parsed_cfg, dict) and parsed_cfg.get("scenes"):
             else:
                 st.caption("가로(16:9) 영상은 길이와 상관없이 유튜브에 일반 동영상으로 올라갑니다.")
 
-if st.button("영상 만들기", type="primary", use_container_width=True):
-    if parsed_cfg is None:
+if st.button("영상 만들기", type="primary", use_container_width=True, key="start_job"):
+    if not isinstance(parsed_cfg, dict):
         st.error("대본(JSON) 형식이 올바르지 않습니다. 쉼표·따옴표를 확인해 주세요.")
-        st.stop()
+    elif not [sc for sc in (parsed_cfg.get("scenes") or []) if sc]:
+        st.error("scenes에 장면이 하나도 없습니다. 대본(JSON)을 확인해 주세요.")
+    else:
+        # 오래된 임시 작업을 먼저 정리하고 새 작업을 만든다.
+        try:
+            store.cleanup()
+        except Exception:
+            pass
 
-    progress = st.progress(0.0, text="영상 생성 준비 중...")
-
-    def report(frac, text):
-        progress.progress(min(max(float(frac), 0.0), 1.0), text=text)
-
-    meta: dict = {}
-    try:
-        mp4_data = ve.build_video_sync(
-            parsed_cfg, pixabay_key, progress=report, overrides=overrides, meta=meta
+        title = str(parsed_cfg.get("title") or "").replace("\n", " ").strip() or "제목 없음"
+        job = store.create(
+            title=title,
+            format=format_key,
+            mode=fmt["mode"],
+            output_name=parsed_cfg.get("output_name") or f"{format_key}_video.mp4",
+            output_label=fmt["label"],
+            script_chars=(stats or {}).get("chars", 0),
         )
-        st.video(mp4_data)
-
-        st.success(
-            f"완성! **{meta['width']}×{meta['height']} · {ve.format_seconds(meta['duration'])}** · "
-            f"장면 {meta['scenes']}개 / 컷 {meta['cuts']}개 · 음성·영상 길이 일치"
+        st.session_state["active_job_id"] = job["id"]
+        qp_set("job", job["id"])
+        thread = threading.Thread(
+            target=run_video_job,
+            args=(store, job["id"], parsed_cfg, (pixabay_key or "").strip(), dict(overrides),
+                  job["output_name"]),
+            name=f"ytm-{job['id']}",
+            daemon=True,
         )
-        if meta.get("youtube_shorts"):
-            st.warning(
-                "이 파일은 **3분 이하 + 세로(9:16)** 라서 유튜브에 올리면 **쇼츠**로 분류됩니다. "
-                "일반 동영상으로 올리시려면 롱폼(16:9)으로 다시 만들거나 3분 5초 이상으로 늘려 주세요."
-            )
+        try:
+            thread.start()
+        except Exception as e:  # noqa: BLE001
+            store.fail(job["id"], f"백그라운드 작업을 시작하지 못했습니다: {e}")
+        st.rerun()
+
+# 생성 중이면 버튼 바로 아래에서도 진행률을 보여준다 — 폰에서 스크롤 위치 때문에
+# 페이지 위쪽 카드를 놓쳐도 "아무 일도 안 일어났다"고 느끼지 않게.
+if current_job and current_job["status"] in jm.ACTIVE_STATUSES:
+    @fragment(JOB_POLL_SECONDS)
+    def _status_near_button():
+        job_now = store.get(current_job_id)
+        if job_now is None:
+            return
+        if job_now["status"] in jm.ACTIVE_STATUSES:
+            st.progress(job_now["progress"],
+                        text=f"{job_now['message']} · 화면 위쪽 카드에서 미리보기·다운로드")
         else:
-            st.caption("가로(16:9) 영상이라 유튜브에 일반 동영상으로 올라갑니다.")
+            st.success("영상이 완성되었습니다. 위쪽 진행 카드에서 미리보기·다운로드하세요.")
 
-        st.download_button(
-            label="MP4 파일 다운로드",
-            data=mp4_data,
-            file_name=parsed_cfg.get("output_name") or f"{format_key}_video.mp4",
-            mime="video/mp4",
-            use_container_width=True,
-        )
-    except Exception as e:
-        st.error(f"오류가 발생했습니다: {e}")
+    _status_near_button()

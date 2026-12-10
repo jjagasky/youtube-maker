@@ -1,0 +1,412 @@
+"""
+백그라운드 영상 생성 작업(job) 저장소 — Streamlit 비의존
+================================================================
+2026-12-10 추가: 영상 생성을 백그라운드 스레드로 돌리고, 화면을 나갔다 와도
+(새로고침 · 폰에서 다른 앱 보고 복귀 · ?job=<id> 링크 재방문) 진행률과 완성 파일을
+그대로 다시 볼 수 있게 작업 상태를 파일로 유지한다.
+
+[구조]
+ - 작업 폴더: <root>/<job_id>/     (기본 root = $YTM_JOBS_DIR 또는 /tmp/ytm_jobs)
+     job.json  작업 상태·진행률·진행 문구·메타 정보(제목/길이/쇼츠·롱폼 구분/경고)
+     video.mp4 완성된 MP4 (파일명은 대본의 output_name)
+ - 메모리(self._jobs)는 최신 값, job.json은 새로고침·서버 재기동 후 복구용 사본이다.
+   진행률 콜백은 초당 여러 번 오므로 디스크 쓰기는 0.5초에 한 번만 하고,
+   상태가 바뀌거나 끝나는 순간에는 반드시 쓴다.
+ - 상태: queued → running → done / error
+ - 새로고침 대응: get()/recent()가 디스크에서 다시 읽어 오고, 실행 중이던 작업의
+   프로세스(pid)가 지금 프로세스와 다르면(서버 재시작) '중단' 으로 정리한다.
+ - 용량 누수 방지: cleanup()이 2시간 지난 완료 작업과 최근 N개(기본 5개)를 넘는
+   완료 작업의 폴더를 지운다. 실행 중인 작업은 지우지 않는다.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+
+STATUS_QUEUED = "queued"
+STATUS_RUNNING = "running"
+STATUS_DONE = "done"
+STATUS_ERROR = "error"
+ACTIVE_STATUSES = (STATUS_QUEUED, STATUS_RUNNING)
+
+DEFAULT_KEEP = 5                    # 최근 작업 몇 건까지 폴더를 남길지
+DEFAULT_MAX_AGE_SECONDS = 2 * 3600  # 2시간이 지난 완료 작업은 정리
+DEFAULT_STALE_SECONDS = 15 * 60     # 실행 중인데 이만큼 조용하면 중단으로 판단
+
+_JOB_ID_RE = re.compile(r"^[0-9A-Za-z_-]{4,64}$")
+
+
+def default_root() -> Path:
+    return Path(os.environ.get("YTM_JOBS_DIR") or "/tmp/ytm_jobs")
+
+
+def new_job_id(now: float | None = None) -> str:
+    """짧은 작업 ID — 예: 20261210-163102-a1b2c3 (초 단위 시각 + 6자리 난수)."""
+    ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() if now is None else now))
+    return f"{ts}-{uuid.uuid4().hex[:6]}"
+
+
+def safe_file_name(name: str | None, fallback: str = "video.mp4") -> str:
+    """대본의 output_name에서 경로를 떼고 안전한 파일명만 남긴다."""
+    raw = str(name or "").strip().replace("\\", "/").split("/")[-1]
+    raw = re.sub(r"[^\w.\-가-힣 ()]+", "_", raw).strip(" ._")
+    if not raw:
+        raw = fallback
+    if not raw.lower().endswith(".mp4"):
+        raw += ".mp4"
+    return raw[:120]
+
+
+def format_label(fmt_key: str | None) -> str:
+    return {
+        "shorts": "📱 쇼츠 9:16",
+        "longform_720p": "🖥️ 롱폼 16:9 · 720p",
+        "longform_1080p": "🖥️ 롱폼 16:9 · 1080p",
+    }.get(str(fmt_key or ""), "📱 쇼츠 9:16")
+
+
+class JobStore:
+    """작업 상태를 메모리 + 작업 폴더(job.json)에 함께 유지하는 저장소."""
+
+    def __init__(self, root: str | Path | None = None, keep: int = DEFAULT_KEEP,
+                 max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+                 stale_seconds: float = DEFAULT_STALE_SECONDS, clock=None):
+        self.root = Path(root) if root is not None else default_root()
+        self.keep = max(0, int(keep))
+        self.max_age_seconds = float(max_age_seconds)
+        self.stale_seconds = float(stale_seconds)
+        self._clock = clock or time.time
+        self._lock = threading.RLock()
+        self._jobs: dict[str, dict] = {}
+        self._active: set[str] = set()      # 이 프로세스에서 스레드가 돌고 있는 작업
+        self._writes: dict[str, float] = {}  # job_id → 마지막 job.json 기록 시각
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+    # ── 경로 ────────────────────────────────────────────────────────────
+    def _valid_id(self, job_id) -> bool:
+        return bool(job_id) and bool(_JOB_ID_RE.match(str(job_id)))
+
+    def job_dir(self, job_id: str) -> Path:
+        if not self._valid_id(job_id):
+            raise ValueError(f"올바르지 않은 작업 ID입니다: {job_id!r}")
+        return self.root / str(job_id)
+
+    def job_file(self, job_id: str) -> Path:
+        return self.job_dir(job_id) / "job.json"
+
+    def output_path(self, job_id: str, file_name: str | None = None) -> str:
+        """완성 MP4를 저장할 경로(작업 폴더 안). 다른 폴더로는 나가지 않는다."""
+        return str(self.job_dir(job_id) / safe_file_name(file_name))
+
+    # ── 생성 · 갱신 ─────────────────────────────────────────────────────
+    def create(self, title: str = "", format: str = "shorts", mode: str = "shorts",
+               output_name: str = "", output_label: str | None = None,
+               script_chars: int = 0) -> dict:
+        job_id = new_job_id(self._clock())
+        now = self._clock()
+        job = {
+            "id": job_id,
+            "status": STATUS_QUEUED,
+            "progress": 0.0,
+            "message": "작업을 준비하고 있습니다...",
+            "created_at": now,
+            "updated_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "pid": os.getpid(),
+            "title": str(title or "").strip()[:120] or "제목 없음",
+            "format": str(format or ""),
+            "format_label": output_label or format_label(format),
+            "mode": str(mode or ""),
+            "output_name": safe_file_name(output_name or f"{format or 'video'}_video.mp4"),
+            "output_path": None,
+            "output_size": 0,
+            "meta": {},
+            "warnings": [],
+            "error": None,
+            "script_chars": int(script_chars or 0),
+        }
+        with self._lock:
+            self.job_dir(job_id).mkdir(parents=True, exist_ok=True)
+            self._jobs[job_id] = job
+            self._active.add(job_id)
+            self._write(job, force=True)
+        return copy.deepcopy(job)
+
+    def mark_running(self, job_id: str) -> dict | None:
+        return self._patch(
+            job_id,
+            status=STATUS_RUNNING,
+            started_at=self._clock(),
+            progress=0.0,
+            message="영상 생성을 시작했습니다...",
+            error=None,
+            force=True,
+        )
+
+    def update_progress(self, job_id: str, progress: float, message: str | None = None) -> dict | None:
+        try:
+            frac = float(progress)
+        except (TypeError, ValueError):
+            frac = 0.0
+        frac = max(0.0, min(1.0, frac))
+        fields = {"progress": frac}
+        if message is not None:
+            fields["message"] = str(message)
+        return self._patch(job_id, **fields)
+
+    def update(self, job_id: str, **fields) -> dict | None:
+        return self._patch(job_id, **fields)
+
+    def finish(self, job_id: str, output_path: str, meta: dict | None = None,
+               warnings: list[str] | None = None) -> dict | None:
+        meta = dict(meta or {})
+        warn = list(warnings or [])
+        if meta.get("youtube_shorts"):
+            warn.append(
+                "이 파일은 3분 이하 + 세로(9:16)라서 유튜브에 올리면 쇼츠로 분류됩니다. "
+                "일반 동영상으로 올리려면 롱폼(16:9)으로 다시 만들거나 3분 5초 이상으로 늘려 주세요."
+            )
+        size = 0
+        try:
+            size = int(os.path.getsize(output_path))
+        except OSError:
+            size = 0
+        if size <= 0:
+            return self.fail(job_id, "완성 파일을 찾지 못했습니다. 다시 만들어 주세요.")
+        with self._lock:
+            self._active.discard(job_id)
+        return self._patch(
+            job_id,
+            status=STATUS_DONE,
+            progress=1.0,
+            message="완성되었습니다!",
+            output_path=str(output_path),
+            output_size=size,
+            meta=meta,
+            warnings=warn,
+            finished_at=self._clock(),
+            error=None,
+            force=True,
+        )
+
+    def fail(self, job_id: str, error: str) -> dict | None:
+        with self._lock:
+            self._active.discard(job_id)
+        return self._patch(
+            job_id,
+            status=STATUS_ERROR,
+            message="영상 생성에 실패했습니다.",
+            error=str(error or "알 수 없는 오류"),
+            finished_at=self._clock(),
+            force=True,
+        )
+
+    # ── 조회 ────────────────────────────────────────────────────────────
+    def get(self, job_id: str | None) -> dict | None:
+        if not self._valid_id(job_id):
+            return None
+        with self._lock:
+            job = self._jobs.get(str(job_id))
+            if job is None:
+                job = self._read(str(job_id))
+                if job is None:
+                    return None
+                self._jobs[str(job_id)] = job
+            elif job.get("status") in ACTIVE_STATUSES:
+                # 실행 중인 작업은 다른 프로세스(또는 테스트용 별도 저장소)가 더 새로운
+                # job.json을 남겼을 수 있으므로, 디스크가 더 최신이면 그쪽을 쓴다.
+                disk = self._read(str(job_id))
+                if disk and float(disk.get("updated_at") or 0) > float(job.get("updated_at") or 0):
+                    self._jobs[str(job_id)] = disk
+                    job = disk
+            job = copy.deepcopy(job)
+        return self._reconcile(job)
+
+    def recent(self, limit: int = DEFAULT_KEEP) -> list[dict]:
+        """최근 작업 목록(새 것 → 옛 것). 디스크와 메모리를 합쳐 메모리 값을 우선한다."""
+        merged: dict[str, dict] = {}
+        for job in self._disk_jobs():
+            merged[job["id"]] = job
+        with self._lock:
+            for job_id, job in self._jobs.items():
+                merged[job_id] = copy.deepcopy(job)
+        jobs = sorted(merged.values(), key=lambda j: float(j.get("created_at") or 0), reverse=True)
+        jobs = [self._reconcile(j) for j in jobs[: max(0, int(limit))]]
+        return [j for j in jobs if j]
+
+    def active_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(self._active)
+
+    # ── 정리 ────────────────────────────────────────────────────────────
+    def cleanup(self, keep: int | None = None, max_age_seconds: float | None = None) -> list[str]:
+        """오래된/넘치는 작업 폴더를 지운다. 실행 중인 작업은 건드리지 않는다."""
+        keep = self.keep if keep is None else max(0, int(keep))
+        max_age = self.max_age_seconds if max_age_seconds is None else float(max_age_seconds)
+        now = self._clock()
+        removed: list[str] = []
+
+        merged: dict[str, dict] = {j["id"]: j for j in self._disk_jobs()}
+        with self._lock:
+            for job_id, job in self._jobs.items():
+                merged[job_id] = copy.deepcopy(job)
+
+        finished = sorted(
+            [j for j in merged.values() if j.get("status") not in ACTIVE_STATUSES],
+            key=lambda j: float(j.get("created_at") or 0),
+            reverse=True,
+        )
+        keep_ids = {j["id"] for j in finished[:keep]}
+        for job in finished:
+            too_old = (now - float(job.get("created_at") or 0)) > max_age
+            beyond_keep = job["id"] not in keep_ids
+            if too_old or beyond_keep:
+                if self._remove(job["id"]):
+                    removed.append(job["id"])
+
+        # job.json이 없이 남은 빈 폴더(중간에 죽은 작업)도 오래되면 치운다.
+        try:
+            dirs = [p for p in self.root.iterdir() if p.is_dir()]
+        except OSError:
+            dirs = []
+        for d in dirs:
+            if not self._valid_id(d.name) or (d / "job.json").exists():
+                continue
+            try:
+                if (now - d.stat().st_mtime) > max_age:
+                    shutil.rmtree(d, ignore_errors=True)
+                    removed.append(d.name)
+            except OSError:
+                continue
+        return removed
+
+    # ── 내부 ────────────────────────────────────────────────────────────
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _patch(self, job_id: str, force: bool = False, **fields) -> dict | None:
+        with self._lock:
+            job = self._jobs.get(str(job_id))
+            if job is None:
+                job = self._read(str(job_id))
+                if job is None:
+                    return None
+                self._jobs[str(job_id)] = job
+            job.update(fields)
+            job["updated_at"] = self._now()
+            if job.get("progress") is not None:
+                try:
+                    job["progress"] = max(0.0, min(1.0, float(job["progress"])))
+                except (TypeError, ValueError):
+                    job["progress"] = 0.0
+            self._write(job, force=force)
+            return copy.deepcopy(job)
+
+    def _write(self, job: dict, force: bool = False) -> None:
+        """job.json 기록. 진행률 콜백 폭주를 막으려고 0.5초에 한 번만 쓴다."""
+        now = self._now()
+        last = self._writes.get(job["id"], 0.0)
+        if not force and (now - last) < 0.5:
+            return
+        self._writes[job["id"]] = now
+        path = self.job_file(job["id"])
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(job, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+    def _read(self, job_id: str) -> dict | None:
+        if not self._valid_id(job_id):
+            return None
+        path = self.job_file(job_id)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or data.get("id") != job_id:
+            return None
+        data.setdefault("status", STATUS_ERROR)
+        data.setdefault("progress", 0.0)
+        data.setdefault("message", "")
+        data.setdefault("meta", {})
+        data.setdefault("warnings", [])
+        return data
+
+    def _disk_jobs(self) -> list[dict]:
+        jobs: list[dict] = []
+        try:
+            paths = list(self.root.glob("*/job.json"))
+        except OSError:
+            return jobs
+        for p in paths:
+            job = self._read(p.parent.name)
+            if job:
+                jobs.append(job)
+        return jobs
+
+    def _reconcile(self, job: dict) -> dict:
+        """실행 중인데 이 프로세스의 스레드가 아니면(서버 재시작·중단) 오류로 정리한다."""
+        if not job or job.get("status") not in ACTIVE_STATUSES:
+            return job
+        job_id = job["id"]
+        with self._lock:
+            is_active_here = job_id in self._active
+        if is_active_here:
+            return job
+
+        pid = job.get("pid")
+        age = self._now() - float(job.get("updated_at") or job.get("created_at") or 0)
+        if pid not in (None, os.getpid()):
+            return self._patch(
+                job_id,
+                status=STATUS_ERROR,
+                message="작업이 중단되었습니다.",
+                error="서버가 다시 시작되어 실행 중이던 작업이 끝나지 않았습니다. 다시 만들어 주세요.",
+                finished_at=self._now(),
+                force=True,
+            ) or job
+        if age > self.stale_seconds:
+            return self._patch(
+                job_id,
+                status=STATUS_ERROR,
+                message="작업이 중단되었습니다.",
+                error="작업이 오랫동안 응답하지 않아 중단으로 표시했습니다. 다시 만들어 주세요.",
+                finished_at=self._now(),
+                force=True,
+            ) or job
+        return job
+
+    def _remove(self, job_id: str) -> bool:
+        if not self._valid_id(job_id):
+            return False
+        with self._lock:
+            if job_id in self._active:
+                return False
+            self._jobs.pop(job_id, None)
+            self._writes.pop(job_id, None)
+        try:
+            shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
+        except OSError:
+            return False
+        return True

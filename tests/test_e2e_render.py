@@ -102,6 +102,30 @@ def test_e2e_longform_1080p_resolution():
     assert abs(meta["duration"] - meta["audio_duration"]) <= 0.15, meta
 
 
+def test_output_path_writes_file_and_skips_bytes():
+    """백그라운드 작업용: output_path를 주면 그 자리에 MP4를 쓰고 bytes는 돌려주지 않는다."""
+    scenes = build_scenes(1, 2)
+    cfg = {"mode": "longform", "channel_name": "테스트 채널", "title": "output_path 테스트", "scenes": scenes}
+    tmpdir = tempfile.mkdtemp(prefix="ytm_out_")
+    out = os.path.join(tmpdir, "nested", "job.mp4")
+
+    original = ve.tts_sentence
+    ve.tts_sentence = fake_tts(3.0)
+    try:
+        meta = {}
+        data = ve.build_video_sync(cfg, "", progress=None, overrides={"format": "longform_720p"},
+                                   meta=meta, output_path=out)
+    finally:
+        ve.tts_sentence = original
+
+    assert data == b""                       # 메모리에 MP4를 올리지 않는다
+    assert os.path.getsize(out) > 20_000
+    info = ve.probe_video(out)
+    assert (info["width"], info["height"]) == (1280, 720), info
+    assert abs(info["duration"] - meta["duration"]) < 0.2, (info, meta)
+    assert meta["has_audio"] is True
+
+
 def test_probe_video_reads_real_output():
     scenes = build_scenes(1, 2)
     cfg = {"mode": "longform", "channel_name": "테스트 채널", "title": "probe 테스트", "scenes": scenes}
