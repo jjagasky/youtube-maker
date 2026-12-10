@@ -31,6 +31,9 @@ PEXELS_PAYLOAD = {
                 {"file_type": "video/mp4", "width": 1280, "link": "https://cdn/1280.mp4"},
                 {"file_type": "video/mp4", "width": 1920, "link": "https://cdn/1920.mp4"},
                 {"file_type": "video/mp4", "width": 3840, "link": "https://cdn/3840.mp4"},
+                # 실제 응답처럼 HLS(m3u8)가 mp4로 섞여 오는 경우 — 내려받기 대상에서 빼야 한다.
+                {"file_type": "video/mp4", "width": None,
+                 "link": "https://cdn/stream.m3u8?token=1"},
             ],
         },
         {"id": 222, "duration": 7, "video_files": []},

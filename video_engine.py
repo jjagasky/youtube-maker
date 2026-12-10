@@ -369,7 +369,7 @@ def scene_sentences(scene: dict) -> list[str]:
 # 한 곳만 있으면 그 곳만 쓰고, 둘 다 없거나 실패하면 카드 배경으로 떨어진다.
 
 PIXABAY_API = "https://pixabay.com/api/videos/"
-PEXELS_API = "https://api.pexels.com/videos/search"
+PEXELS_API = "https://api.pexels.com/v1/videos/search"  # 구 /videos/search 경로는 폐기 예정
 
 
 def search_pixabay_videos(keyword: str, api_key: str, per_page: int = 20) -> list[dict]:
@@ -410,8 +410,20 @@ def search_pixabay_videos(keyword: str, api_key: str, per_page: int = 20) -> lis
 
 
 def _pick_pexels_file(files: list[dict]) -> str | None:
-    """Pexels video_files 중 mp4 하나를 고른다(합성 속도 위해 1280폭에 가까운 것)."""
-    mp4s = [f for f in (files or []) if f.get("file_type") == "video/mp4" and f.get("link")]
+    """Pexels video_files 중 내려받을 mp4 하나를 고른다(합성 속도 위해 1280폭에 가까운 것).
+
+    HLS(m3u8) 항목은 file_type이 video/mp4로 와도 mp4 파일이 아니라 제외한다.
+    """
+    mp4s = []
+    for f in files or []:
+        link = f.get("link") or ""
+        if f.get("file_type") != "video/mp4" or not link:
+            continue
+        if link.lower().split("?")[0].endswith(".m3u8"):
+            continue
+        if int(f.get("width") or 0) <= 0:
+            continue
+        mp4s.append(f)
     if not mp4s:
         return None
     mp4s.sort(key=lambda f: (abs(int(f.get("width") or 0) - 1280), int(f.get("width") or 0)))
@@ -423,7 +435,7 @@ def search_pexels_videos(keyword: str, api_key: str, per_page: int = 20,
     """Pexels Video Search API. 키가 없거나 실패하면 빈 목록(예외를 밖으로 던지지 않는다)."""
     if not api_key or not keyword:
         return []
-    params: dict = {"query": keyword.strip(), "per_page": per_page, "size": "medium"}
+    params: dict = {"query": keyword.strip(), "per_page": per_page}
     if orientation in ("portrait", "landscape", "square"):
         params["orientation"] = orientation
     headers = {"Authorization": (api_key or "").strip()}
