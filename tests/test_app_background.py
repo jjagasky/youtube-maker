@@ -270,6 +270,124 @@ def test_generate_failure_is_shown_in_panel():
         ve.build_video_sync = original
 
 
+# ── 대본 비우기 (전체 지우기 버튼 · 제작 시작 시 자동 비우기) ────────────
+
+def script_value(at: AppTest) -> str:
+    return at.text_area(key="script_json").value
+
+
+def fake_fast_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None):
+    """TTS·ffmpeg 없이 바로 끝나는 가짜 렌더(자동 비우기 흐름 확인용)."""
+    if progress:
+        progress(0.5, "장면 1/1 렌더링...")
+    make_tiny_mp4(output_path)
+    meta.update({"duration": 12.0, "width": 1080, "height": 1920, "scenes": 1, "cuts": 2,
+                 "audio_duration": 12.0, "has_audio": True, "youtube_shorts": True})
+    return b""
+
+
+def test_clear_button_empties_script_and_does_not_refill_sample():
+    at = fresh_app(tmp_root(), session={"script_json": "{ 남아 있는 대본 }"})
+    assert "🧹 대본 전체 지우기" in button_labels(at)
+
+    at.button(key="clear_script").click().run()
+    assert not at.exception, at.exception
+    assert script_value(at) == "", repr(script_value(at))
+
+    # 한 번 더 실행해도 예시 대본이 기본값으로 되살아나지 않는다.
+    at.run()
+    assert not at.exception, at.exception
+    assert script_value(at) == "", repr(script_value(at))
+
+
+def test_sample_fill_button_still_refills_after_clear():
+    at = fresh_app(tmp_root())
+    at.button(key="clear_script").click().run()
+    assert script_value(at) == ""
+
+    fills = [b for b in at.button if "예시 채우기" in b.label]
+    assert len(fills) == 2, button_labels(at)
+    fills[0].click().run()
+    assert not at.exception, at.exception
+    assert "scenes" in script_value(at)
+
+
+def test_auto_clear_checkbox_is_on_by_default():
+    at = fresh_app(tmp_root())
+    boxes = [c for c in at.checkbox if "자동 비우기" in c.label]
+    assert boxes, [c.label for c in at.checkbox]
+    assert boxes[0].value is True
+
+
+def test_successful_start_clears_script_by_default():
+    root = tmp_root()
+    original = ve.build_video_sync
+    ve.build_video_sync = fake_fast_build
+    try:
+        at = fresh_app(root, session={
+            "script_json": __import__("json").dumps(SMALL_SCRIPT, ensure_ascii=False)})
+        before = script_value(at)
+        assert "scenes" in before
+
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "작업이 시작되지 않았습니다"
+        assert script_value(at) == "", repr(script_value(at))
+        assert any("대본을 비웠습니다" in c.value for c in at.caption)
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        assert store.get(job_id)["status"] == "done"
+    finally:
+        ve.build_video_sync = original
+
+
+def test_auto_clear_off_keeps_script_after_start():
+    root = tmp_root()
+    original = ve.build_video_sync
+    ve.build_video_sync = fake_fast_build
+    try:
+        text = __import__("json").dumps(SMALL_SCRIPT, ensure_ascii=False)
+        at = fresh_app(root, session={"script_json": text, "auto_clear_script": False})
+        assert [c for c in at.checkbox if "자동 비우기" in c.label][0].value is False
+
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+        assert script_value(at) == text
+        job_id = at.query_params.get("job")
+        assert job_id, "작업이 시작되지 않았습니다"
+    finally:
+        ve.build_video_sync = original
+
+
+def test_invalid_json_is_kept_even_with_auto_clear_on():
+    root = tmp_root()
+    at = fresh_app(root, session={"script_json": "{ 잘못된 JSON "})
+    assert [c for c in at.checkbox if "자동 비우기" in c.label][0].value is True
+
+    at.button(key="start_job").click().run()
+    assert not at.exception, at.exception
+    assert any("대본(JSON) 형식이 올바르지 않습니다" in e.value for e in at.error)
+    assert script_value(at) == "{ 잘못된 JSON ", "오타를 고칠 수 있게 대본이 남아야 합니다"
+    assert jm.JobStore(root=root).recent(limit=5) == []
+    assert not any("대본을 비웠습니다" in c.value for c in at.caption)
+
+
+def test_empty_scenes_keeps_script():
+    root = tmp_root()
+    text = __import__("json").dumps({"title": "장면 없음", "scenes": []}, ensure_ascii=False)
+    at = fresh_app(root, session={"script_json": text})
+    at.button(key="start_job").click().run()
+    assert not at.exception, at.exception
+    assert any("장면이 하나도 없습니다" in e.value for e in at.error)
+    assert script_value(at) == text
+
+
 # ── 최근 작업 목록 ──────────────────────────────────────────────────────
 
 def test_recent_list_shows_jobs_and_opens_one():

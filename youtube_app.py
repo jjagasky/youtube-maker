@@ -400,21 +400,59 @@ with st.expander("🎙️ 음성 톤 설정 (기본: 차분한 중저음)", expa
                "'JSON 설정 그대로'를 고르면 아래 대본 안의 voice/rate/pitch 값이 쓰입니다.")
 
 # ── 2) 대본(JSON) ──────────────────────────────────────────────────────
+# 위젯(key="script_json") 값을 스크립트 안에서 바꾸면 StreamlitAPIException이 난다.
+# → 값을 바꾸는 일은 모두 콜백(on_click)이나 "다음 실행에서 비우기" 플래그로 처리한다.
+def fill_script(text: str) -> None:
+    """예시 대본 채우기 — 버튼 콜백에서 실행되므로 위젯 재생성 전에 값이 바뀐다."""
+    st.session_state["script_json"] = text
+    st.session_state.pop("_script_clear_note", None)
+
+
+def clear_script() -> None:
+    """🧹 대본 전체 지우기 — 예시 대본이 기본값으로 다시 채워지지 않도록 세션 값을 직접 비운다."""
+    st.session_state["script_json"] = ""
+    st.session_state["_script_clear_note"] = True
+
+
+# 영상 만들기 직후(다음 실행 시작 시) 대본을 비우라는 신호.
+# 이미 그려진 text_area의 값을 같은 실행에서 바꾸면 예외가 나므로, 한 번 쉬었다가 비운다.
+if st.session_state.pop("_clear_script_on_next_run", False):
+    st.session_state["script_json"] = ""
+    st.session_state["_script_clear_note"] = True
+
 if "script_json" not in st.session_state:
     st.session_state["script_json"] = json.dumps(SAMPLE_JSON, ensure_ascii=False, indent=2)
 
 sample_a, sample_b = st.columns(2)
-if sample_a.button("📱 쇼츠 예시 채우기", use_container_width=True):
-    st.session_state["script_json"] = json.dumps(SAMPLE_JSON, ensure_ascii=False, indent=2)
-    st.rerun()
-if sample_b.button("🖥️ 롱폼 4분 30초 예시 채우기", use_container_width=True):
-    st.session_state["script_json"] = json.dumps(SAMPLE_LONGFORM_JSON, ensure_ascii=False, indent=2)
-    st.rerun()
+sample_a.button(
+    "📱 쇼츠 예시 채우기",
+    use_container_width=True,
+    on_click=fill_script,
+    args=(json.dumps(SAMPLE_JSON, ensure_ascii=False, indent=2),),
+)
+sample_b.button(
+    "🖥️ 롱폼 4분 30초 예시 채우기",
+    use_container_width=True,
+    on_click=fill_script,
+    args=(json.dumps(SAMPLE_LONGFORM_JSON, ensure_ascii=False, indent=2),),
+)
 
 json_input = st.text_area(
     "대본(JSON)을 붙여넣으세요 (keyword / keywords 항목으로 무료 영상을 자동 검색합니다)",
     height=340,
     key="script_json",
+)
+
+if st.session_state.pop("_script_clear_note", False):
+    st.caption("🧹 대본을 비웠습니다. 다음 대본을 붙여넣으면 바로 시작할 수 있습니다.")
+
+st.button("🧹 대본 전체 지우기", key="clear_script", use_container_width=True, on_click=clear_script)
+auto_clear_script = st.checkbox(
+    "영상 만들기를 누르면 대본 자동 비우기",
+    value=True,
+    key="auto_clear_script",
+    help="영상 제작이 정상 시작되면 대본 입력칸을 비워 다음 대본을 바로 붙여넣을 수 있게 합니다. "
+         "대본 형식이 잘못돼 제작이 시작되지 않았을 때는 그대로 남겨 두어 오타를 고칠 수 있습니다.",
 )
 
 overrides = {"tone": tone, "format": format_key}
@@ -500,6 +538,10 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
             thread.start()
         except Exception as e:  # noqa: BLE001
             store.fail(job["id"], f"백그라운드 작업을 시작하지 못했습니다: {e}")
+        else:
+            # 정상적으로 제작이 시작됐을 때만 대본을 비운다(형식 오류·실행 실패 때는 그대로 남깁니다).
+            if auto_clear_script:
+                st.session_state["_clear_script_on_next_run"] = True
         st.rerun()
 
 # 생성 중이면 버튼 바로 아래에서도 진행률을 보여준다 — 폰에서 스크롤 위치 때문에
