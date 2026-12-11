@@ -1,5 +1,5 @@
 """
-모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v5 (Pixabay · Pexels 무료 영상 연동)
+모바일 & PC 겸용 유튜브 쇼츠(9:16) · 롱폼(16:9) 자동 영상 제작기 v6 (Pixabay · Pexels 무료 영상 연동)
 - 출력 포맷 선택: 📱 쇼츠(9:16 세로 1080×1920) / 🖥️ 롱폼(16:9 가로 1280×720·1920×1080)
 - 길이 제한 없음: 대본(음성) 전체 길이가 그대로 영상 길이가 됩니다(180초 잘림 없음)
 - 생성 결과의 실제 길이·해상도를 확인해 보여주고, 유튜브 쇼츠 자동 분류 여부를 경고
@@ -8,6 +8,10 @@
 - 🔑 API 키는 Streamlit Secrets(PIXABAY_API_KEY · PEXELS_API_KEY)나 환경변수에 저장해 두면
   입력창 없이 자동으로 사용합니다(입력창에 새 키를 넣으면 그 키가 우선).
 - 📂 대본 .json 파일 업로드: 새 파일일 때만 한 번 채우고, 깨진 파일은 경고만 띄웁니다
+- 🖼️ [v6] 장면 이미지 직접 업로드: 여러 장 올리면 장면마다 천천히 줌/패닝(Ken Burns)하고
+  장면 사이를 fade(0.5초)로 이어 붙여 사진이 영상처럼 흐릅니다. 순서가 뒤죽박죽이어도
+  Gemini AI(선택)가 대본 흐름에 맞춰 배치하고, 키가 없으면 올린 순서대로 안전하게 폴백합니다.
+  이 모드에서는 Pixabay/Pexels 키가 없어도 됩니다.
 - 한 장면(STEP) 안에서도 2~3컷 이상으로 잘라 화면이 자주 바뀝니다
 - 음성은 문장 단위로 합성해 실제 오디오 길이에 영상 길이를 1:1로 맞춥니다
 - API 키가 없거나 검색 결과가 없을 때는 다크 그라데이션 카드 배경으로 자동 대체
@@ -25,11 +29,12 @@ import time
 
 import streamlit as st
 
+import image_matcher as im
 import jobs as jm
 import video_engine as ve
 from api_keys import resolve_api_key, saved_secret
 
-st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v5", page_icon="🎬", layout="centered")
+st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v6", page_icon="🎬", layout="centered")
 
 
 # ── 0) 백그라운드 작업 저장소 · 패널 ─────────────────────────────────────
@@ -100,7 +105,9 @@ def load_output(path: str, size: int, mtime: float) -> bytes | None:
 
 
 def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
-                  overrides: dict, output_name: str, pexels_key: str = "") -> None:
+                  overrides: dict, output_name: str, pexels_key: str = "",
+                  image_paths: list[str] | None = None, auto_match_images: bool = True,
+                  gemini_key: str = "") -> None:
     """작업 스레드 본체 — Streamlit API를 호출하지 않고 저장소만 갱신한다."""
     store.mark_running(job_id)
     out_path = store.output_path(job_id, output_name)
@@ -111,11 +118,17 @@ def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
     try:
         meta: dict = {}
         ve.build_video_sync(cfg, pixabay_key, progress=report, overrides=overrides,
-                            meta=meta, output_path=out_path, pexels_key=pexels_key)
-        store.finish(job_id, out_path, meta)
+                            meta=meta, output_path=out_path, pexels_key=pexels_key,
+                            image_paths=image_paths, auto_match_images=auto_match_images,
+                            gemini_key=gemini_key)
+        store.finish(job_id, out_path, meta, warnings=meta.get("warnings") or [])
     except Exception as e:  # noqa: BLE001 — 어떤 예외든 화면에 남긴다
         detail = str(e).strip() or type(e).__name__
         store.fail(job_id, detail)
+    finally:
+        # 업로드 이미지는 렌더가 끝나면 지운다(완성 MP4는 그대로 남는다).
+        if image_paths:
+            store.discard_images(job_id)
 
 
 def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> None:
@@ -164,6 +177,13 @@ def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> 
             )
             for w in job.get("warnings") or []:
                 st.warning(w)
+            if meta.get("image_mode"):
+                bits = [f"업로드 이미지 {meta.get('image_count', 0)}장"]
+                if meta.get("transitions"):
+                    bits.append(f"장면 전환 {meta.get('transition') or 'fade'} {meta['transitions']}회")
+                st.caption(" · ".join(bits))
+            if meta.get("image_note"):
+                st.caption(meta["image_note"])
             if not (job.get("warnings") or []) and meta.get("duration"):
                 st.caption("가로(16:9) 영상이라 유튜브에 일반 동영상으로 올라갑니다.")
             st.download_button(
@@ -281,8 +301,9 @@ SAMPLE_LONGFORM_JSON = {
     ],
 }
 
-st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v5")
-st.caption("Pixabay · Pexels 무료 API 키(Streamlit Secrets에 저장 가능)를 쓰면 장면마다 실제 배경 영상이 깔립니다. "
+st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v6")
+st.caption("배경은 **스톡 영상**(Pixabay · Pexels 무료 API 키, Streamlit Secrets 저장 가능)이나 "
+           "**내 이미지 업로드**(장면마다 천천히 움직이고 fade로 이어짐 · Gemini AI 순서 자동 맞춤) 중에 고르세요. "
            "쇼츠(9:16)와 롱폼(16:9)을 골라 만들 수 있고, 길이는 대본 분량 그대로 나옵니다.")
 
 # ── 0) 진행 중 · 최근 작업 패널 ─────────────────────────────────────────
@@ -384,38 +405,126 @@ fmt = ve.FORMATS[format_key]
 st.caption(f"출력: **{fmt['width']}×{fmt['height']} · 30fps** · 길이 제한 없음 "
            f"(대본·음성 전체 길이가 그대로 영상 길이가 됩니다)")
 
+# ── 1-b) 내 이미지로 만들기 (선택) ─────────────────────────────────────
+# 업로드한 이미지를 장면마다 천천히 움직이고(Ken Burns) fade로 잇는다.
+# 순서가 뒤죽박죽이어도 Gemini 비전이 대본 흐름에 맞춰 다시 배치한다(키가 없으면 올린 순서).
+UPLOAD_LABEL = "🖼️ 내 이미지로 영상 만들기"
+STOCK_LABEL = "🎬 스톡 영상 (Pixabay · Pexels)"
+
+st.markdown("**🖼️ 장면 이미지 직접 업로드 (선택)**")
+uploaded_images = st.file_uploader(
+    "장면 이미지 직접 업로드 (선택)",
+    type=["png", "jpg", "jpeg", "webp"],
+    accept_multiple_files=True,
+    key="scene_images",
+    help="AI로 만든 장면 이미지를 여러 장 올리면, 장면마다 천천히 줌/패닝하고 장면 사이를 "
+         "fade(0.5초)로 부드럽게 이어 영상처럼 만듭니다. 순서가 뒤죽박죽이어도 Gemini AI가 "
+         "대본 흐름에 맞춰 배치합니다(PNG · JPG · JPEG · WEBP).",
+)
+
+image_uploads: list[tuple[str, bytes]] = []
+dropped_images: list[str] = []
+for f in uploaded_images or []:
+    try:
+        data = f.getvalue()
+    except Exception:  # noqa: BLE001 — 업로드 읽기 실패로 앱이 죽지 않게
+        dropped_images.append(getattr(f, "name", "이미지"))
+        continue
+    if not im.is_readable_image(data):
+        dropped_images.append(f.name)
+        continue
+    image_uploads.append((f.name, data))
+
+if dropped_images:
+    st.error("이미지로 열 수 없어 제외한 파일: " + ", ".join(dropped_images))
+
+if image_uploads:
+    st.caption(f"업로드한 이미지 **{len(image_uploads)}장** — AI 자동 맞춤을 끄면 이 순서 그대로 배치됩니다.")
+    cols = st.columns(4)
+    for i, (name, data) in enumerate(image_uploads[:8]):
+        with cols[i % 4]:
+            st.image(data, caption=f"{i + 1}. {name}", width=120)
+    if len(image_uploads) > 8:
+        st.caption(f"… 외 {len(image_uploads) - 8}장")
+
+if image_uploads:
+    bg_source = st.radio(
+        "배경 소스",
+        [UPLOAD_LABEL, STOCK_LABEL],
+        index=0,
+        horizontal=True,
+        key="bg_source",
+        help="내 이미지로 만들면 Pixabay/Pexels 키가 없어도 됩니다.",
+    )
+else:
+    bg_source = STOCK_LABEL
+
+use_my_images = bg_source == UPLOAD_LABEL and bool(image_uploads)
+auto_match_images = False
+gemini_key = ""
+
+if use_my_images:
+    auto_match_images = st.checkbox(
+        "이미지 순서 자동 맞춤 (Gemini AI)",
+        value=True,
+        key="auto_match_images",
+        help="대본 장면의 제목·자막·내레이션을 읽고 이미지를 흐름에 맞는 장면에 배치합니다. "
+             "키가 없거나 실패하면 올린 순서대로 안전하게 배치하고 안내합니다.",
+    )
+    if auto_match_images:
+        gemini_saved = saved_secret("GEMINI_API_KEY")
+        gemini_typed = st.text_input(
+            "Gemini API 키 (이미지 순서 자동 맞춤)",
+            type="password",
+            key="gemini_key_input",
+            help="aistudio.google.com/apikey 에서 무료로 발급받을 수 있습니다. "
+                 "Streamlit Secrets에 GEMINI_API_KEY로 저장해 두면 입력하지 않아도 됩니다.",
+        )
+        if gemini_saved:
+            st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — GEMINI_API_KEY")
+        gemini_key = resolve_api_key(gemini_typed, gemini_saved)
+        if not gemini_key:
+            st.caption("키가 없으면 올린 순서대로 배치합니다(영상 제작은 그대로 진행됩니다).")
+    else:
+        st.caption("자동 맞춤을 끄면 올린 순서 그대로 장면에 배치합니다.")
+
 pixabay_saved = saved_secret("PIXABAY_API_KEY")
 pexels_saved = saved_secret("PEXELS_API_KEY")
+pixabay_key = ""
+pexels_key = ""
 
-st.markdown("**🎞️ 배경 영상 API 키** (선택 사항)")
-pixabay_typed = st.text_input(
-    "Pixabay 무료 API 키",
-    type="password",
-    key="pixabay_key_input",
-    help="pixabay.com/api/docs/ 에서 로그인하면 바로 보이는 키를 붙여넣으세요. "
-         "Streamlit Secrets에 PIXABAY_API_KEY로 저장해 두면 입력하지 않아도 됩니다.",
-)
-if pixabay_saved:
-    st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — PIXABAY_API_KEY")
-
-pexels_typed = st.text_input(
-    "Pexels 무료 API 키 (이미 키가 있는 경우만)",
-    type="password",
-    key="pexels_key_input",
-    help="Pexels는 현재 신규 API 키 발급을 중단했습니다(pexels.com/api 안내). "
-         "이미 키가 있거나 나중에 발급이 재개되면 여기에 넣거나 Secrets에 PEXELS_API_KEY로 저장하세요.",
-)
-if pexels_saved:
-    st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — PEXELS_API_KEY")
-
-pixabay_key = resolve_api_key(pixabay_typed, pixabay_saved)
-pexels_key = resolve_api_key(pexels_typed, pexels_saved)
-if pixabay_key and pexels_key:
-    st.caption("Pixabay·Pexels 키가 모두 있어 장면마다 두 곳의 클립을 번갈아 가져옵니다.")
-elif pixabay_key or pexels_key:
-    st.caption(f"{('Pixabay' if pixabay_key else 'Pexels')} 키로 배경 영상을 가져옵니다.")
+if use_my_images:
+    st.caption("🖼️ 내 이미지로 만들 때는 배경 영상 API 키가 필요 없습니다.")
 else:
-    st.caption("키가 없으면 깔끔한 카드 배경으로 제작됩니다.")
+    st.markdown("**🎞️ 배경 영상 API 키** (선택 사항)")
+    pixabay_typed = st.text_input(
+        "Pixabay 무료 API 키",
+        type="password",
+        key="pixabay_key_input",
+        help="pixabay.com/api/docs/ 에서 로그인하면 바로 보이는 키를 붙여넣으세요. "
+             "Streamlit Secrets에 PIXABAY_API_KEY로 저장해 두면 입력하지 않아도 됩니다.",
+    )
+    if pixabay_saved:
+        st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — PIXABAY_API_KEY")
+
+    pexels_typed = st.text_input(
+        "Pexels 무료 API 키 (이미 키가 있는 경우만)",
+        type="password",
+        key="pexels_key_input",
+        help="Pexels는 현재 신규 API 키 발급을 중단했습니다(pexels.com/api 안내). "
+             "이미 키가 있거나 나중에 발급이 재개되면 여기에 넣거나 Secrets에 PEXELS_API_KEY로 저장하세요.",
+    )
+    if pexels_saved:
+        st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — PEXELS_API_KEY")
+
+    pixabay_key = resolve_api_key(pixabay_typed, pixabay_saved)
+    pexels_key = resolve_api_key(pexels_typed, pexels_saved)
+    if pixabay_key and pexels_key:
+        st.caption("💡 Pixabay·Pexels 키가 모두 있어 장면마다 두 곳의 클립을 번갈아 가져옵니다.")
+    elif pixabay_key or pexels_key:
+        st.caption(f"{('Pixabay' if pixabay_key else 'Pexels')} 키로 배경 영상을 가져옵니다.")
+    else:
+        st.caption("키가 없으면 깔끔한 카드 배경으로 제작됩니다.")
 
 with st.expander("🎙️ 음성 톤 설정 (기본: 차분한 중저음)", expanded=False):
     tone = st.selectbox("톤 프리셋", list(ve.TONE_PRESETS.keys()), index=0)
@@ -616,6 +725,8 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
         st.error("대본(JSON) 형식이 올바르지 않습니다. 쉼표·따옴표를 확인해 주세요.")
     elif not [sc for sc in (parsed_cfg.get("scenes") or []) if sc]:
         st.error("scenes에 장면이 하나도 없습니다. 대본(JSON)을 확인해 주세요.")
+    elif use_my_images and not image_uploads:
+        st.error("내 이미지로 만들려면 이미지를 1장 이상 올려 주세요.")
     else:
         # 오래된 임시 작업을 먼저 정리하고 새 작업을 만든다.
         try:
@@ -634,10 +745,24 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
         )
         st.session_state["active_job_id"] = job["id"]
         qp_set("job", job["id"])
+
+        # 업로드 이미지는 이 실행이 끝나면 사라질 수 있으므로, 스레드를 띄우기 전에
+        # 작업 폴더에 파일로 내려 두고 경로만 넘긴다(백그라운드 스레드에서도 접근 가능).
+        image_paths: list[str] = []
+        if use_my_images:
+            try:
+                image_paths = store.save_uploaded_images(job["id"], image_uploads)
+            except Exception as e:  # noqa: BLE001
+                image_paths = []
+                st.error(f"업로드 이미지를 임시 폴더에 저장하지 못했습니다: {e}")
+            if not image_paths:
+                store.fail(job["id"], "업로드 이미지를 임시 폴더에 저장하지 못했습니다. 다시 시도해 주세요.")
+                st.rerun()
+
         thread = threading.Thread(
             target=run_video_job,
             args=(store, job["id"], parsed_cfg, pixabay_key, dict(overrides),
-                  job["output_name"], pexels_key),
+                  job["output_name"], pexels_key, image_paths, auto_match_images, gemini_key),
             name=f"ytm-{job['id']}",
             daemon=True,
         )

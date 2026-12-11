@@ -191,7 +191,7 @@ def test_generate_button_starts_background_job_and_finishes():
     original = ve.build_video_sync
     calls = []
 
-    def fake_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key=""):
+    def fake_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key="", **kwargs):
         calls.append({"title": cfg.get("title"), "format": (overrides or {}).get("format"),
                       "output_path": output_path})
         if progress:
@@ -246,7 +246,7 @@ def test_generate_failure_is_shown_in_panel():
     root = tmp_root()
     original = ve.build_video_sync
 
-    def failing_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key=""):
+    def failing_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key="", **kwargs):
         if progress:
             progress(0.1, "장면 1/1 음성 합성 중...")
         raise RuntimeError("장면 1 음성 합성에 실패했습니다.")
@@ -277,7 +277,7 @@ def script_value(at: AppTest) -> str:
     return at.text_area(key="script_json").value
 
 
-def fake_fast_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key=""):
+def fake_fast_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None, output_path=None, pexels_key="", **kwargs):
     """TTS·ffmpeg 없이 바로 끝나는 가짜 렌더(자동 비우기 흐름 확인용)."""
     if progress:
         progress(0.5, "장면 1/1 렌더링...")
@@ -541,7 +541,7 @@ def test_saved_env_keys_are_used_without_typing():
     seen = {}
 
     def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
-                      output_path=None, pexels_key=""):
+                      output_path=None, pexels_key="", **kwargs):
         seen["pixabay"] = pixabay_key
         seen["pexels"] = pexels_key
         make_tiny_mp4(output_path)
@@ -586,7 +586,7 @@ def test_typed_key_overrides_saved_key():
     seen = {}
 
     def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
-                      output_path=None, pexels_key=""):
+                      output_path=None, pexels_key="", **kwargs):
         seen["pixabay"] = pixabay_key
         make_tiny_mp4(output_path)
         meta.update({"duration": 12.0, "width": 1080, "height": 1920, "scenes": 1, "cuts": 2,
@@ -660,6 +660,176 @@ def test_close_job_button_returns_to_editor():
     assert not at.exception, at.exception
     assert DONE_BUTTON_LABEL not in [d.label for d in at.download_button]
     assert "job" not in at.query_params
+
+
+# ── 🖼️ 장면 이미지 업로드 (내 이미지로 만들기) ─────────────────────────
+IMAGE_UPLOADER_KEY = "scene_images"
+UPLOAD_LABEL = "🖼️ 내 이미지로 영상 만들기"
+
+
+def png_bytes(color=(200, 40, 40), size=(320, 560), name_fmt="PNG") -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format=name_fmt)
+    return buf.getvalue()
+
+
+def upload_images(at: AppTest, files) -> AppTest:
+    at.file_uploader(key=IMAGE_UPLOADER_KEY).set_value(files)
+    at.run()
+    return at
+
+
+def clear_gemini_env() -> None:
+    """이 샌드박스/CI에 GEMINI_API_KEY 환경변수가 남아 있어도 '키 없음' 흐름을 검사할 수 있게 지운다."""
+    os.environ.pop("GEMINI_API_KEY", None)
+
+
+def has_widget(collection, key: str) -> bool:
+    """위젯이 화면에 있는지(AppTest는 없는 키를 찾으면 KeyError를 낸다)."""
+    try:
+        collection(key)
+        return True
+    except KeyError:
+        return False
+
+
+def test_image_uploader_accepts_png_jpg_webp_and_shows_my_image_mode():
+    clear_gemini_env()
+    at = fresh_app(tmp_root())
+    assert not at.exception, at.exception
+    uploader = at.file_uploader(key=IMAGE_UPLOADER_KEY)
+    assert sorted(uploader.allowed_type) == [".jpeg", ".jpg", ".png", ".webp"], uploader.allowed_type
+    assert uploader.accept_multiple_files is True
+
+    at = upload_images(at, [("a.png", png_bytes(), "image/png"),
+                            ("b.png", png_bytes((40, 40, 200)), "image/png")])
+    assert not at.exception, at.exception
+    assert not at.error, [e.value for e in at.error]
+    assert at.radio(key="bg_source").value == UPLOAD_LABEL, "이미지를 올리면 내 이미지 모드가 기본입니다"
+    assert at.checkbox(key="auto_match_images").value is True, "AI 자동 맞춤은 기본 켜짐"
+    assert has_widget(at.text_input, "gemini_key_input") is True
+    caps = "\n".join(c.value for c in at.caption)
+    assert "올린 순서" in caps, caps
+
+
+def test_image_mode_hides_stock_api_key_inputs():
+    clear_gemini_env()
+    at = fresh_app(tmp_root())
+    at = upload_images(at, [("a.png", png_bytes(), "image/png")])
+    assert has_widget(at.text_input, "pixabay_key_input") is False, "내 이미지 모드에서는 Pixabay 키가 필요 없다"
+    caps = "\n".join(c.value for c in at.caption)
+    assert "배경 영상 API 키가 필요 없습니다" in caps
+
+
+def test_broken_image_file_is_reported_and_excluded():
+    clear_gemini_env()
+    at = fresh_app(tmp_root())
+    at = upload_images(at, [("good.png", png_bytes(), "image/png"),
+                            ("bad.png", b"not an image", "image/png")])
+    assert any("열 수 없어 제외" in e.value and "bad.png" in e.value for e in at.error), \
+        [e.value for e in at.error]
+
+
+def test_starting_with_images_passes_paths_to_engine_and_saves_them():
+    clear_gemini_env()
+    root = tmp_root()
+    original = ve.build_video_sync
+    seen: dict = {}
+
+    def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
+                      output_path=None, pexels_key="", **kwargs):
+        seen.update(kwargs)
+        # 스레드는 지금 이 순간 이미지 파일을 읽을 수 있어야 한다
+        seen["paths_exist_at_build"] = all(os.path.exists(p) for p in (kwargs.get("image_paths") or []))
+        make_tiny_mp4(output_path)
+        meta.update({"duration": 8.0, "width": 1080, "height": 1920, "scenes": 2, "cuts": 2,
+                     "audio_duration": 8.0, "has_audio": True, "youtube_shorts": True,
+                     "image_mode": True, "image_count": 2, "transitions": 1, "transition": "fade",
+                     "image_source": "fallback", "image_note": "Gemini 키가 없어 올린 순서대로 배치했습니다."})
+        return b""
+
+    ve.build_video_sync = capture_build
+    try:
+        at = fresh_app(root, session={
+            "script_json": json.dumps(SMALL_SCRIPT, ensure_ascii=False)})
+        at = upload_images(at, [("one.png", png_bytes(), "image/png"),
+                                ("two.png", png_bytes((30, 180, 60)), "image/png")])
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "작업이 시작되지 않았습니다"
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        assert store.get(job_id)["status"] == "done", store.get(job_id)
+
+        paths = seen.get("image_paths") or []
+        assert len(paths) == 2, paths
+        assert seen.get("paths_exist_at_build") is True, "스레드가 읽을 수 있게 파일로 남아 있어야 합니다"
+        assert all(p.startswith(os.path.join(root, job_id)) for p in paths), paths
+        assert not any(os.path.exists(p) for p in paths), "렌더가 끝나면 업로드 이미지는 정리됩니다"
+        assert seen.get("gemini_key") == ""          # 입력하지 않았으므로 빈 값 → 올린 순서로 폴백
+        assert seen.get("auto_match_images") is True
+
+        at.run()
+        assert not at.exception, at.exception
+        caps = "\n".join(c.value for c in at.caption)
+        assert "업로드 이미지 2장" in caps and "fade" in caps, caps
+        assert "올린 순서대로" in caps, caps
+    finally:
+        ve.build_video_sync = original
+
+
+def test_typed_gemini_key_is_passed_to_engine():
+    root = tmp_root()
+    original = ve.build_video_sync
+    seen: dict = {}
+
+    def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
+                      output_path=None, pexels_key="", **kwargs):
+        seen.update(kwargs)
+        make_tiny_mp4(output_path)
+        meta.update({"duration": 8.0, "width": 1080, "height": 1920, "scenes": 1, "cuts": 1,
+                     "audio_duration": 8.0, "has_audio": True, "youtube_shorts": True})
+        return b""
+
+    ve.build_video_sync = capture_build
+    try:
+        at = fresh_app(root, session={
+            "script_json": json.dumps(SMALL_SCRIPT, ensure_ascii=False)})
+        at = upload_images(at, [("one.png", png_bytes(), "image/png")])
+        at.text_input(key="gemini_key_input").input("  gemini-typed  ").run()
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        assert seen.get("gemini_key") == "gemini-typed", seen
+    finally:
+        ve.build_video_sync = original
+
+
+def test_auto_match_off_skips_gemini_key_input():
+    clear_gemini_env()
+    at = fresh_app(tmp_root())
+    at = upload_images(at, [("a.png", png_bytes(), "image/png")])
+    at.checkbox(key="auto_match_images").uncheck().run()
+    assert not at.exception, at.exception
+    assert has_widget(at.text_input, "gemini_key_input") is False
+    caps = "\n".join(c.value for c in at.caption)
+    assert "올린 순서 그대로" in caps
 
 
 if __name__ == "__main__":

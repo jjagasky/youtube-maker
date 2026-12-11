@@ -99,6 +99,34 @@ def test_percent_parse():
     assert vt.format_percent(4) == "+4%"
 
 
+# ── 장면 겹침(xfade) 계산 ──────────────────────────────────────────────
+
+def test_plan_xfade_keeps_total_length_equal_to_scene_frames():
+    scenes = [150, 120, 90]          # 5초 · 4초 · 3초 (30fps)
+    overlap = 15                     # 0.5초
+    clips, offsets = vt.plan_xfade(scenes, overlap)
+
+    assert clips == [150, 135, 105], clips           # 뒤 클립만 겹침만큼 길다
+    assert offsets == [135, 255], offsets            # 전환 시작 프레임
+    assert sum(clips) - (len(scenes) - 1) * overlap == sum(scenes), "겹침 계산 후 총 길이 보존"
+    assert all(o > 0 for o in offsets)
+    # 전환 j는 앞 클립들의 끝에서 시작한다: offset = (앞 클립 합) - (j+1)*겹침
+    assert offsets[0] == clips[0] - overlap
+    assert offsets[1] == clips[0] + clips[1] - 2 * overlap
+
+
+def test_plan_xfade_single_scene_has_no_transition():
+    assert vt.plan_xfade([300], 15) == ([300], [])
+    assert vt.plan_xfade([300], 0) == ([300], [])
+
+
+def test_can_xfade_rejects_too_short_scenes():
+    assert vt.can_xfade([150, 120], 15) is True
+    assert vt.can_xfade([150], 15) is False            # 장면 1개
+    assert vt.can_xfade([150, 16], 15) is False        # 겹침보다 짧은 장면
+    assert vt.can_xfade([150, 120], 0) is False
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

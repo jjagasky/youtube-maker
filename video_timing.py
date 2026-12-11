@@ -174,6 +174,41 @@ def segment_frames(bounds: list[int]) -> list[int]:
     return [b - a for a, b in zip(bounds, bounds[1:])]
 
 
+# ── 장면 전환(xfade) 겹침 계산 ──────────────────────────────────────────
+# 업로드 이미지로 만들 때 장면 사이를 부드럽게 잇는다. xfade는 앞 클립의 끝 D초와
+# 뒤 클립의 앞 D초를 겹쳐 그리므로, 겹친 만큼 뒤 클립을 D프레임 더 길게 만들어 두면
+# **최종 영상 길이 = Σ장면 프레임 수 = 음성 길이**가 정확히 맞는다. 그 겹침 구간은
+# 앞 장면 내레이션이 끝나기 D초 전에 시작되어, 새 장면 내레이션이 시작되는 순간
+# 화면 전환이 막 끝난다(말과 그림이 어긋나지 않는다).
+
+def can_xfade(scene_frames: list[int], overlap_frames: int) -> bool:
+    """모든 장면이 겹침 구간보다 충분히 길어야 xfade를 안전하게 쓸 수 있다."""
+    if len(scene_frames) < 2 or overlap_frames <= 0:
+        return False
+    return all(int(f) > int(overlap_frames) + 2 for f in scene_frames)
+
+
+def plan_xfade(scene_frames: list[int], overlap_frames: int) -> tuple[list[int], list[int]]:
+    """장면 프레임 목록 → (클립 프레임 목록, 전환 시작 프레임 목록).
+
+    클립 0은 장면 길이 그대로, 클립 i(>=1)는 겹침(overlap_frames)만큼 더 길게 만든다.
+    전환 j(클립 j-1 → j)의 시작 시각 = (앞선 클립 프레임 합) - (j+1) * 겹침.
+    출력 총 프레임 = Σ클립 - (n-1)*겹침 = Σ장면 프레임.
+    """
+    scene_frames = [max(1, int(f)) for f in scene_frames]
+    overlap = max(0, int(overlap_frames))
+    if len(scene_frames) <= 1 or overlap == 0:
+        return list(scene_frames), []
+
+    clips = [scene_frames[0]] + [f + overlap for f in scene_frames[1:]]
+    offsets: list[int] = []
+    acc = 0
+    for j in range(len(scene_frames) - 1):
+        acc += clips[j]
+        offsets.append(acc - (j + 1) * overlap)
+    return clips, offsets
+
+
 # ── 길이 추정 · 유튜브 분류 판정 ─────────────────────────────────────────
 
 # 유튜브는 '3분 이하 + 세로/정사각' 영상을 업로드 경로와 무관하게 쇼츠로 분류한다.

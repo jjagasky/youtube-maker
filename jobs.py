@@ -42,6 +42,7 @@ DEFAULT_MAX_AGE_SECONDS = 2 * 3600  # 2시간이 지난 완료 작업은 정리
 DEFAULT_STALE_SECONDS = 15 * 60     # 실행 중인데 이만큼 조용하면 중단으로 판단
 
 _JOB_ID_RE = re.compile(r"^[0-9A-Za-z_-]{4,64}$")
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 
 def default_root() -> Path:
@@ -63,6 +64,17 @@ def safe_file_name(name: str | None, fallback: str = "video.mp4") -> str:
     if not raw.lower().endswith(".mp4"):
         raw += ".mp4"
     return raw[:120]
+
+
+def safe_image_name(name: str | None, index: int = 0) -> str:
+    """업로드 이미지 이름 → 경로가 빠진 안전한 파일명(지원 확장자만 유지)."""
+    raw = str(name or "").strip().replace("\\", "/").split("/")[-1]
+    raw = re.sub(r"[^\w.\-가-힣 ()]+", "_", raw).strip(" ._")
+    stem, ext = os.path.splitext(raw)
+    if ext.lower() not in _IMAGE_EXTS:
+        stem, ext = (stem or raw), ".png"
+    stem = (stem or f"image{index}")[:80]
+    return f"{stem}{ext.lower()}"
 
 
 def format_label(fmt_key: str | None) -> str:
@@ -108,6 +120,62 @@ class JobStore:
     def output_path(self, job_id: str, file_name: str | None = None) -> str:
         """완성 MP4를 저장할 경로(작업 폴더 안). 다른 폴더로는 나가지 않는다."""
         return str(self.job_dir(job_id) / safe_file_name(file_name))
+
+    def images_dir(self, job_id: str) -> Path:
+        return self.job_dir(job_id) / "images"
+
+    def save_uploaded_images(self, job_id: str, files, subdir: str = "images") -> list[str]:
+        """업로드 이미지 (이름, 바이트) 목록을 작업 폴더에 저장하고 경로를 돌려준다.
+
+        Streamlit `UploadedFile`은 그 실행이 끝나면 사라질 수 있어, 영상은 백그라운드
+        스레드에서 돈다. 그래서 시작 전에 여기에 파일로 내려 두고 **경로만** 넘긴다.
+        반환 순서는 넘긴 순서 그대로다(폴백 배치 순서로도 쓴다).
+        """
+        if not self._valid_id(job_id):
+            raise ValueError(f"올바르지 않은 작업 ID입니다: {job_id!r}")
+        target = self.job_dir(job_id) / str(subdir)
+        target.mkdir(parents=True, exist_ok=True)
+
+        paths: list[str] = []
+        used: set[str] = set()
+        saved = 0
+        for idx, item in enumerate(files or []):
+            try:
+                name, data = item
+            except (TypeError, ValueError):
+                continue
+            if not data:
+                continue
+            safe = safe_image_name(name, idx)
+            stem, ext = os.path.splitext(safe)
+            k = 1
+            while safe.lower() in used:
+                safe = f"{stem}_{k}{ext}"
+                k += 1
+            used.add(safe.lower())
+            path = target / safe
+            try:
+                with open(path, "wb") as f:
+                    f.write(bytes(data))
+            except OSError:
+                continue
+            paths.append(str(path))
+            saved += 1
+        if saved:
+            self.update(job_id, image_count=saved)
+        return paths
+
+    def discard_images(self, job_id: str, subdir: str = "images") -> None:
+        """렌더가 끝난 작업의 업로드 이미지를 지운다(완성 MP4는 남긴다).
+
+        큰 이미지를 여러 장 올리면 작업 폴더가 커지므로, 영상이 끝난 뒤 바로 치운다.
+        """
+        if not self._valid_id(job_id):
+            return
+        try:
+            shutil.rmtree(self.job_dir(job_id) / str(subdir), ignore_errors=True)
+        except OSError:
+            pass
 
     # ── 생성 · 갱신 ─────────────────────────────────────────────────────
     def create(self, title: str = "", format: str = "shorts", mode: str = "shorts",

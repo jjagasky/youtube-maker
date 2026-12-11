@@ -1,7 +1,10 @@
 # youtube-maker — 유튜브 쇼츠·롱폼 자동 제작기
 
 Streamlit 웹앱 하나로 **9:16 쇼츠**와 **16:9 롱폼** 영상을 대본(JSON)만 넣어 만듭니다.
-Pixabay(또는 Pexels) 무료 영상 API 키를 넣으면 장면마다 실제 배경 영상이 깔리고, 키가 없으면 다크 카드 배경으로 만듭니다.
+배경은 두 가지 방식으로 만들 수 있습니다.
+
+- **🎬 스톡 영상**: Pixabay(또는 Pexels) 무료 영상 API 키를 넣으면 장면마다 실제 배경 영상이 깔립니다(키가 없으면 다크 카드 배경).
+- **🖼️ 내 이미지**: AI로 만든 장면 이미지를 여러 장 올리면 키가 하나도 없어도 영상이 됩니다. 장면마다 천천히 줌·패닝(Ken Burns)하고, 장면 사이는 0.5초 fade로 부드럽게 이어집니다. 이미지 순서는 **Gemini AI가 대본 흐름에 맞춰** 자동 배치합니다.
 
 ## API 키 한 번만 저장하기 (매번 붙여넣지 않기)
 
@@ -13,6 +16,7 @@ Pixabay(또는 Pexels) 무료 영상 API 키를 넣으면 장면마다 실제 �
    ```toml
    PIXABAY_API_KEY = "pixabay에서_복사한_키"
    PEXELS_API_KEY = "pexels_키가_있을_때만"
+   GEMINI_API_KEY = "내_이미지_순서_자동_맞춤용_키"
    ```
 
 3. 저장하면 앱이 다시 시작되고, 키 입력창 아래에 **✅ 저장된 Secrets 키를 사용 중입니다**가 표시됩니다.
@@ -21,6 +25,22 @@ Pixabay(또는 Pexels) 무료 영상 API 키를 넣으면 장면마다 실제 �
    - `secrets.toml`이 없거나 값이 비어 있어도 오류가 나지 않고 카드 배경으로 동작합니다.
 
 > **Pexels 안내(2026-12 현재)**: Pexels는 신규 API 키 발급을 전면 중단했습니다("New API key issuance is currently paused" — https://www.pexels.com/api/). 이미 키가 있는 경우에만 Pexels를 쓸 수 있고, 두 키가 모두 있으면 장면마다 두 곳을 번갈아 가져옵니다.
+
+## 🖼️ 내 이미지로 만들기 (v6)
+
+1. 앱의 **🖼️ 장면 이미지 직접 업로드 (선택)** 에 PNG·JPG·JPEG·WEBP 이미지를 여러 장 올립니다(최대 30장 분석).
+2. **배경 소스**에서 `🖼️ 내 이미지로 영상 만들기`(이미지를 올리면 기본)를 고릅니다. 이 모드에서는 Pixabay/Pexels 키가 **필요 없습니다**.
+3. **이미지 순서 자동 맞춤 (Gemini AI)** 이 기본 켜짐입니다. Gemini API 키는 `Secrets`의 `GEMINI_API_KEY` 또는 화면 입력칸으로 넣습니다(무료 키: https://aistudio.google.com/apikey).
+4. **영상 만들기**를 누르면 장면마다 이미지 한 장이 배정되고, 그 장면의 내레이션 길이만큼 천천히 줌인/줌아웃·좌우 패닝하며 움직입니다.
+
+동작 규칙
+
+- **순서가 뒤죽박죽이어도 됩니다.** Gemini 비전 모델이 장면의 제목·자막·내레이션·키워드를 읽고 각 장면에 가장 어울리는 이미지를 골라 배치합니다.
+- 키가 없거나 API 오류·타임아웃·응답 해석 실패면 **절대 멈추지 않고 올린 순서대로** 배치한 뒤, 완성 화면에 그 사실을 안내합니다(파일 이름에 번호가 있으면 그 순서가 그대로 유지됩니다).
+- 이미지가 장면보다 적으면 같은 이미지를 여러 장면에 다시 씁니다. 많으면 남는 이미지는 쓰지 않고, 장면 수와 이미지 수가 같으면 한 번씩 모두 씁니다.
+- 장면과 장면 사이는 `xfade`(fade, 0.5초)로 겹쳐 잇습니다. 겹친 0.5초만큼 뒤 클립을 길게 만들어 **최종 영상 길이 = 내레이션 길이**(프레임 단위)를 유지합니다.
+- 모델은 수시로 단종되므로 `gemini-flash-lite-latest` → `gemini-3.5-flash-lite` → `gemini-flash-latest` 순서로 시도하고, 429·5xx는 같은 모델로 한 번 더 시도합니다(2026-12-11 확인: `gemini-2.0-flash`·`gemini-2.5-flash`는 신규 사용자에게 404).
+- 많은 장면(기본 6개 초과)은 ffmpeg에 동시에 열리는 디코더가 많아 메모리가 부족해지므로, 조각을 먼저 합친 뒤 다시 합칩니다(길이 계산은 동일).
 
 ## 영상 포맷
 
@@ -99,13 +119,15 @@ Streamlit Community Cloud에는 그대로 올리면 됩니다(`packages.txt`의 
 ## 테스트
 
 ```bash
-python3 tests/test_video_timing.py    # 타이밍 계산
+python3 tests/test_video_timing.py    # 타이밍 계산 (장면 겹침 xfade 포함)
 python3 tests/test_options.py         # 음성 톤·옵션
 python3 tests/test_formats.py         # 포맷·길이 제한 없음·쇼츠 판정·오버레이 크기
 python3 tests/test_jobs.py            # 백그라운드 작업 저장소: 진행률·새로고침 복구·정리 정책
-python3 tests/test_app_background.py  # Streamlit 화면: 작업 생성→진행률→완성 복구·?job= 링크·대본 비우기·JSON 파일 업로드·저장된 키 사용
-python3 tests/test_keys.py            # API 키 해석: Secrets → 환경변수, secrets 파일이 없어도 예외 없음
+python3 tests/test_app_background.py  # Streamlit 화면: 작업 생성→진행률→완성 복구·?job= 링크·대본 비우기·JSON 파일 업로드·이미지 업로드·저장된 키 사용
+python3 tests/test_keys.py            # API 키 해석: Secrets → 환경변수(PIXABAY·PEXELS·GEMINI), secrets 파일이 없어도 예외 없음
 python3 tests/test_sources.py         # 배경 영상 소스: Pixabay·Pexels 교차/단독/없음, 응답 파싱
+python3 tests/test_image_matcher.py   # 이미지 순서 맞춤: 썸네일·프롬프트·응답 파싱·모델 폴백·오류/타임아웃 시 안전 폴백
+python3 tests/test_image_render.py    # 내 이미지 E2E: Ken Burns 모션 + fade 전환 + 길이 일치(9:16·16:9·12장면)
 python3 tests/test_e2e_render.py      # 실제 ffmpeg E2E: 9:16 30초 + 16:9 4분40초(잘림 없음) + 1080p
 ```
 

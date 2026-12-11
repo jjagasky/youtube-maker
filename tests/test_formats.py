@@ -167,6 +167,20 @@ def test_overlay_default_size_keeps_backward_compat():
     assert ve.overlay_size("longform") == (1920, 1080)
 
 
+def test_photo_overlay_keeps_more_of_the_image_visible():
+    """업로드 이미지 모드(photo=True)는 글자 띠를 얇게 해서 그림이 화면을 더 많이 차지한다."""
+    with tempfile.TemporaryDirectory() as td:
+        for mode, w, h in (("shorts", 1080, 1920), ("longform", 1280, 720)):
+            clear = []
+            for photo in (False, True):
+                out = os.path.join(td, f"{mode}_{photo}.png")
+                ve.render_overlay_png(mode, "채널", "제목", "장면", "자막 한 줄", 0, 3, out,
+                                      transparent=True, width=w, height=h, photo=photo)
+                alpha = Image.open(out).convert("RGBA").getchannel("A")
+                clear.append(sum(1 for a in alpha.tobytes() if a == 0))
+            assert clear[1] > clear[0], f"{mode}: 사진 모드가 글자 띠가 더 얇아야 합니다 {clear}"
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

@@ -35,3 +35,11 @@ def saved_secret(name: str, secrets=None, env=None) -> str:
 def resolve_api_key(typed: str, saved: str) -> str:
     """입력창 값이 있으면 그것을(덮어쓰기), 없으면 저장된 키를 쓴다."""
     return (typed or "").strip() or (saved or "").strip()
+
+
+GEMINI_SECRET_NAME = "GEMINI_API_KEY"
+
+
+def gemini_api_key(secrets=None, env=None) -> str:
+    """이미지 순서 자동 맞춤용 Gemini 키(st.secrets → 환경변수). 없으면 빈 문자열."""
+    return saved_secret(GEMINI_SECRET_NAME, secrets=secrets, env=env)

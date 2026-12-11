@@ -57,3 +57,16 @@ def test_env_is_read_from_os_when_not_given():
         assert api_keys.saved_secret("YTM_TEST_KEY", secrets=DictSecrets()) == "from-os"
     finally:
         os.environ.pop("YTM_TEST_KEY", None)
+
+
+# ── GEMINI_API_KEY (이미지 순서 자동 맞춤) ────────────────────────────
+
+def test_gemini_key_read_from_secrets_then_env():
+    assert api_keys.gemini_api_key(secrets=DictSecrets(GEMINI_API_KEY=" g-key "), env={}) == "g-key"
+    assert api_keys.gemini_api_key(secrets=DictSecrets(), env={"GEMINI_API_KEY": "env-g"}) == "env-g"
+    assert api_keys.gemini_api_key(secrets=BrokenSecrets(), env={}) == ""
+
+
+def test_gemini_key_typed_overrides_saved():
+    assert api_keys.resolve_api_key("typed", api_keys.gemini_api_key(secrets=DictSecrets(),
+                                                                     env={"GEMINI_API_KEY": "saved"})) == "typed"
