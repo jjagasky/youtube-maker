@@ -832,6 +832,94 @@ def test_auto_match_off_skips_gemini_key_input():
     assert "올린 순서 그대로" in caps
 
 
+# ── 대본 JSON: 끝 쉼표·스마트 따옴표·코드블록 복구 (2026-12-12) ──────────
+
+def test_mobile_paste_script_with_trailing_comma_and_smart_quotes_starts_job():
+    """폰에서 붙여넣은 대본(스마트 따옴표·끝 쉼표·코드블록)도 그대로 영상 제작까지 간다."""
+    root = tmp_root()
+    original = ve.build_video_sync
+    ve.build_video_sync = fake_fast_build
+    text = (
+        "```json\n{\n"
+        "  “title”: “스마트 따옴표 대본”,\n"
+        "  “output_name”: “fox.mp4”,\n"
+        "  “scenes”: [\n"
+        "    {“heading”: “장면 1”, “narration”: “첫 문장이에요.”},\n"
+        "  ],\n"
+        "}\n```"
+    )
+    try:
+        at = fresh_app(root, session={"script_json": text})
+        assert not at.exception, at.exception
+        assert not at.error, [e.value for e in at.error]
+        caps = "\n".join(c.value for c in at.caption)
+        assert "자동으로 고쳐" in caps, caps
+        assert [m.value or m.label for m in at.metric], "장면·분량 미리보기가 나와야 합니다"
+
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "보정된 대본으로 작업이 시작되지 않았습니다"
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        job = store.get(job_id)
+        assert job["status"] == "done", job
+        assert job["title"] == "스마트 따옴표 대본", job["title"]
+    finally:
+        ve.build_video_sync = original
+
+
+def test_broken_json_shows_line_number_and_hint():
+    """정말 구조가 깨진 대본은 어느 줄이 문제인지 안내한다(쉼표가 빠진 5번째 줄)."""
+    text = ('{\n  "title": "제목",\n  "scenes": [\n'
+            '    {"heading": "장면 1"}\n    {"heading": "장면 2"}\n  ]\n}')
+    at = fresh_app(tmp_root(), session={"script_json": text})
+    at.button(key="start_job").click().run()
+    assert not at.exception, at.exception
+    errs = "\n".join(e.value for e in at.error)
+    assert "대본(JSON) 형식이 올바르지 않습니다" in errs, errs
+    assert "번째 줄" in errs and "💡" in errs, errs
+    assert "^" in errs, "문제 지운에 ^ 표시가 있어야 합니다: " + errs
+
+
+def test_image_save_failure_reason_reaches_job_card():
+    """이미지 저장 실패 시 예전의 '다시 시도'만이 아니라 진짜 원인(파일명·사유)이 남는다."""
+    clear_gemini_env()
+    root = tmp_root()
+    original = jm.JobStore.save_uploaded_images
+
+    def boom(self, job_id, files, subdir="images"):
+        raise jm.ImageSaveError("작업 폴더에 쓸 수 없습니다",
+                                [("a.png", "저장 공간이 부족합니다(ENOSPC)")])
+
+    jm.JobStore.save_uploaded_images = boom
+    try:
+        at = fresh_app(root, session={
+            "script_json": json.dumps(SMALL_SCRIPT, ensure_ascii=False)})
+        at = upload_images(at, [("a.png", png_bytes(), "image/png")])
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "작업 레코드가 만들어져야 합니다(실패 이유를 보여 주려면)"
+        job = jm.JobStore(root=root).get(job_id)
+        assert job["status"] == "error", job
+        assert "저장 공간이 부족" in job["error"], job["error"]
+        assert "a.png" in job["error"], job["error"]
+
+        at.run()   # 화면 카드에도 같은 원인이 보이는지
+        errs = "\n".join(e.value for e in at.error)
+        assert "업로드 이미지를 임시 폴더에 저장하지 못했습니다" in errs, errs
+        assert "ENOSPC" in errs, errs
+    finally:
+        jm.JobStore.save_uploaded_images = original
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

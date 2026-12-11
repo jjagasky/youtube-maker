@@ -3,6 +3,7 @@
 `python3 tests/test_jobs.py` (또는 `python3 -m pytest tests/test_jobs.py -q`)
 """
 
+import io
 import json
 import os
 import sys
@@ -323,6 +324,134 @@ def test_missing_job_json_returns_none():
     with open(os.path.join(d, "job.json"), "w", encoding="utf-8") as f:
         f.write("{ broken json")
     assert store.get("20260101-000000-aaaaaa") is None
+
+
+# ── 업로드 이미지 저장 (임시 폴더) ─────────────────────────────────────
+# 2026-12-12: "업로드 이미지를 임시 폴더에 저장하지 못했습니다" 원인을 남기도록 보강하면서 추가.
+
+class FakeUpload(io.BytesIO):
+    """Streamlit `UploadedFile` 흉내 — read()로 이미 소비해도 getvalue()는 전체를 돌려준다."""
+
+    def __init__(self, name: str, data: bytes, consume: bool = False):
+        super().__init__(data)
+        self.name = name
+        self.type = "image/png"
+        if consume:
+            self.read()          # 위치가 끝으로 간 상태를 만든다
+
+
+class ReadOnlyUpload:
+    """getvalue()가 없고 seek/read만 있는 파일류(getvalue가 빈 값을 내는 경우 대비)."""
+
+    def __init__(self, name: str, data: bytes):
+        self.name = name
+        self._buf = io.BytesIO(data)
+
+    def seek(self, *args):
+        return self._buf.seek(*args)
+
+    def read(self, *args):
+        return self._buf.read(*args)
+
+
+def test_save_uploaded_images_reads_full_bytes_after_read():
+    """read()로 끝까지 읽혀 있어도 getvalue()로 전체를 살려 저장해야 한다."""
+    store, root = make_store()
+    job = store.create(title="이미지 작업")
+    files = [FakeUpload("first.png", b"A" * 120, consume=True),
+             FakeUpload("second.png", b"B" * 80)]
+    paths = store.save_uploaded_images(job["id"], files)
+    assert len(paths) == 2, paths
+    assert [os.path.getsize(p) for p in paths] == [120, 80]
+    assert store.get(job["id"])["image_count"] == 2
+
+
+def test_save_uploaded_images_works_without_getvalue():
+    store, _ = make_store()
+    job = store.create(title="이미지 작업")
+    paths = store.save_uploaded_images(job["id"], [ReadOnlyUpload("only-read.png", b"C" * 40)])
+    assert len(paths) == 1 and os.path.getsize(paths[0]) == 40, paths
+
+
+def test_save_uploaded_images_reports_empty_file_by_name():
+    """0바이트 파일은 조용히 건너뛰지 않고 파일명과 이유를 담아 알린다."""
+    store, _ = make_store()
+    job = store.create(title="이미지 작업")
+    try:
+        store.save_uploaded_images(job["id"], [FakeUpload("빈파일.png", b"")])
+    except jm.ImageSaveError as exc:
+        detail = exc.detail()
+        assert "빈파일.png" in detail, detail
+        assert "0바이트" in detail, detail
+    else:
+        raise AssertionError("아무것도 저장하지 못했으면 ImageSaveError가 나야 합니다")
+
+
+def test_save_uploaded_images_reports_disk_full_reason():
+    """공간 부족(ENOSPC)처럼 실제 원인을 메시지에 남긴다(예전엔 조용히 빈 목록)."""
+    store, _ = make_store()
+    job = store.create(title="이미지 작업")
+    real_open = open
+
+    def boom(path, mode="r", *args, **kwargs):
+        if "b" in str(mode) and str(path).lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            raise OSError(28, "No space left on device")
+        return real_open(path, mode, *args, **kwargs)
+
+    import builtins
+    builtins.open = boom
+    try:
+        store.save_uploaded_images(job["id"], [FakeUpload("a.png", b"x" * 10)])
+    except jm.ImageSaveError as exc:
+        detail = exc.detail()
+        assert "ENOSPC" in detail, detail
+        assert "a.png" in detail, detail
+    else:
+        raise AssertionError("저장 실패는 ImageSaveError로 알려야 합니다")
+    finally:
+        builtins.open = real_open
+
+
+def test_save_uploaded_images_falls_back_when_job_dir_unusable():
+    """작업 폴더에 쓸 수 없으면 시스템 임시 폴더로 우회하고, 그 사실을 경고로 남긴다."""
+    store, _ = make_store()
+    job = store.create(title="이미지 작업")
+    target = store.images_dir(job["id"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("폴더가 아니라 파일")          # mkdir이 실패하는 상황을 만든다
+
+    paths = store.save_uploaded_images(job["id"], [FakeUpload("a.png", b"x" * 30)])
+    assert len(paths) == 1 and os.path.getsize(paths[0]) == 30, paths
+    assert job["id"] in paths[0], paths
+    warnings = store.get(job["id"]).get("image_save_warnings") or []
+    assert any("임시 폴더" in w for w in warnings), warnings
+
+    store.discard_images(job["id"])
+    assert not any(os.path.exists(p) for p in paths), "우회 저장한 이미지도 정리돼야 합니다"
+
+
+def test_save_uploaded_images_partial_failure_warns():
+    store, _ = make_store()
+    job = store.create(title="이미지 작업")
+    paths = store.save_uploaded_images(job["id"], [FakeUpload("good.png", b"x" * 10),
+                                                   FakeUpload("broken.png", b"")])
+    assert len(paths) == 1
+    warnings = store.get(job["id"]).get("image_save_warnings") or []
+    assert any("broken.png" in w for w in warnings), warnings
+
+
+def test_safe_image_name_keeps_weird_names_writable():
+    """공백·한글·경로·특수문자가 섞인 이름도 저장 가능한 이름으로 바꾼다."""
+    store, _ = make_store()
+    job = store.create(title="이름 테스트")
+    names = ["ChatGPT Image 2026년 12월 11일 오후 02_52_10.png",
+             "path/to/pic.jpg", "C:\\Users\\me\\pic.png", "가" * 80 + ".png",
+             "pic #1 & 2 (복사).webp"]
+    paths = store.save_uploaded_images(job["id"], [(n, b"x" * 5) for n in names])
+    assert len(paths) == len(names), paths
+    for p in paths:
+        assert os.path.basename(p).encode("utf-8").__len__() <= 255
+        assert os.path.dirname(p) == str(store.images_dir(job["id"]))
 
 
 if __name__ == "__main__":

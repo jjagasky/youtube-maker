@@ -107,6 +107,24 @@ Streamlit 웹앱 하나로 **9:16 쇼츠**와 **16:9 롱폼** 영상을 대본(J
 - 업로드 파일의 `(이름, 크기, sha1)` 서명을 `st.session_state["_last_uploaded_script_digest"]`에 남겨 **새 파일이 올라왔을 때만 한 번** 채웁니다. 그래서 업로더에 같은 파일이 남아 있어도 무한 `st.rerun()`이 돌지 않고, **🧹 대본 전체 지우기** 뒤에 다시 덮어쓰지도 않습니다. 업로더에서 파일을 떼어 낸 뒤 다시 올리면 새 파일처럼 다시 채웁니다.
 - 깨진 UTF-8이거나 JSON이 아닌 파일은 앱을 죽이지 않고 `st.error`로 알리며, 입력칸의 기존 대본은 그대로 둡니다.
 
+## 대본 JSON이 깨져 보일 때 (관대한 파서 · 2026-12-12)
+
+폰에서 붙여넣으면 아래처럼 형식이 조금씩 망가지는 일이 흔합니다. `script_json.py`가 이런 대본을 **자동으로 고쳐 읽고**, 무엇을 고쳤는지 화면에 한 줄로 알려 줍니다.
+
+- 끝 쉼표(`{"a": 1,}`), 쉼표가 두 번(`,,`)
+- 스마트 따옴표(`“ ” ‘ ’`) · 작은따옴표(`'`) · 전각 기호(`， ： ｛ ｝`)
+- 문자열 안의 이스케이프 안 된 따옴표(`"그는 "안녕"이라고"`) — 따옴표 뒤에 `, : } ]` 또는 줄 끝이 오면 닫는 따옴표로, 그 밖에는 문장 속 글자로 판단합니다.
+- 코드블록(```` ```json … ``` ````), 앞쪽 설명 문장("다음은 대본입니다: {…}"), 주석(`//`, `/* */`), 따옴표 없는 키, `True/False/None`, 문자열 안의 진짜 줄바꿈
+
+정말 구조가 깨져(중괄호·대괄호·쉼표 누락 등) 읽을 수 없을 때만 오류를 보여 주며, **몇 번째 줄 몇 번째 글자인지 · 그 줄 내용 · `^` 위치 · 고치는 힌트**를 함께 안내합니다.
+
+## 업로드 이미지 저장 실패 안내 (2026-12-12)
+
+- 업로드 이미지는 백그라운드 스레드가 읽을 수 있게 작업 폴더(`$YTM_JOBS_DIR` 또는 `/tmp/ytm_jobs/<job_id>/images/`)에 먼저 저장합니다.
+- 파일마다 `getvalue()` → `seek(0)+read()` → `getbuffer()` 순서로 읽어, `read()`로 이미 소비된 파일이 0바이트로 넘어가지 않게 합니다.
+- 작업 폴더에 쓸 수 없으면 시스템 임시 폴더로 자동 우회하고, 공간이 모자라면 오래된 작업을 먼저 정리한 뒤 다시 시도합니다.
+- 한 장도 저장하지 못하면 "다시 시도해 주세요" 대신 **실패한 파일명과 진짜 사유**(ENOSPC 저장 공간 부족 · EACCES 권한 없음 · 이름 초과 등)를 작업 카드와 `job.json`, 서버 로그에 남깁니다. 일부만 실패하면 저장된 이미지로 영상을 만들고 경고로 알립니다.
+
 ## 실행 · 배포
 
 ```bash
@@ -122,13 +140,14 @@ Streamlit Community Cloud에는 그대로 올리면 됩니다(`packages.txt`의 
 python3 tests/test_video_timing.py    # 타이밍 계산 (장면 겹침 xfade 포함)
 python3 tests/test_options.py         # 음성 톤·옵션
 python3 tests/test_formats.py         # 포맷·길이 제한 없음·쇼츠 판정·오버레이 크기
-python3 tests/test_jobs.py            # 백그라운드 작업 저장소: 진행률·새로고침 복구·정리 정책
+python3 tests/test_jobs.py            # 백그라운드 작업 저장소: 진행률·새로고침 복구·정리 정책·업로드 이미지 저장(0바이트·공간 부족·우회)
 python3 tests/test_app_background.py  # Streamlit 화면: 작업 생성→진행률→완성 복구·?job= 링크·대본 비우기·JSON 파일 업로드·이미지 업로드·저장된 키 사용
 python3 tests/test_keys.py            # API 키 해석: Secrets → 환경변수(PIXABAY·PEXELS·GEMINI), secrets 파일이 없어도 예외 없음
 python3 tests/test_sources.py         # 배경 영상 소스: Pixabay·Pexels 교차/단독/없음, 응답 파싱
 python3 tests/test_image_matcher.py   # 이미지 순서 맞춤: 썸네일·프롬프트·응답 파싱·모델 폴백·오류/타임아웃 시 안전 폴백
 python3 tests/test_image_render.py    # 내 이미지 E2E: Ken Burns 모션 + fade 전환 + 길이 일치(9:16·16:9·12장면)
 python3 tests/test_e2e_render.py      # 실제 ffmpeg E2E: 9:16 30초 + 16:9 4분40초(잘림 없음) + 1080p
+python3 tests/test_script_json.py     # 대본 JSON 관대한 파싱: 끝 쉼표·스마트 따옴표·코드블록·이스케이프 안 된 따옴표·줄 번호 안내
 ```
 
 세부 원리는 각 파일 상단 주석 참고: `video_timing.py`(프레임/샘플 격자 계산), `video_engine.py`(TTS·컷·렌더·합성·검증).

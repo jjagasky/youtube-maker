@@ -24,13 +24,16 @@
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
 import image_matcher as im
 import jobs as jm
+import script_json as sj
 import video_engine as ve
 from api_keys import resolve_api_key, saved_secret
 
@@ -42,6 +45,20 @@ JOB_POLL_SECONDS = 1.5  # 실행 중일 때 진행률 자동 갱신 주기
 STATUS_ICON = {jm.STATUS_QUEUED: "⏳", jm.STATUS_RUNNING: "🎬", jm.STATUS_DONE: "✅", jm.STATUS_ERROR: "⚠️"}
 STATUS_TEXT = {jm.STATUS_QUEUED: "대기 중", jm.STATUS_RUNNING: "영상 만드는 중",
                jm.STATUS_DONE: "완성", jm.STATUS_ERROR: "오류"}
+
+KST = timezone(timedelta(hours=9))
+
+
+def job_time_str(timestamp, fmt: str = "%H:%M:%S") -> str:
+    """작업 시각을 한국 시간으로 보여 준다.
+
+    Streamlit Cloud 서버 시계는 UTC라서, 그대로 `time.localtime()`을 쓰면 14:52에 만든
+    작업이 05:52로 보인다. 화면에서는 항상 KST로 보여 준다.
+    """
+    try:
+        return datetime.fromtimestamp(float(timestamp or 0), KST).strftime(fmt)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
 
 
 @st.cache_resource(show_spinner=False)
@@ -121,7 +138,9 @@ def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
                             meta=meta, output_path=out_path, pexels_key=pexels_key,
                             image_paths=image_paths, auto_match_images=auto_match_images,
                             gemini_key=gemini_key)
-        store.finish(job_id, out_path, meta, warnings=meta.get("warnings") or [])
+        # 이미지 저장 단계에서 남긴 경고(일부 실패·임시 폴더 우회)를 완성 카드에 함께 보여 준다.
+        saved_warnings = list((store.get(job_id) or {}).get("image_save_warnings") or [])
+        store.finish(job_id, out_path, meta, warnings=saved_warnings + list(meta.get("warnings") or []))
     except Exception as e:  # noqa: BLE001 — 어떤 예외든 화면에 남긴다
         detail = str(e).strip() or type(e).__name__
         store.fail(job_id, detail)
@@ -136,7 +155,7 @@ def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> 
     status = job.get("status", jm.STATUS_QUEUED)
     icon = STATUS_ICON.get(status, "•")
     label = STATUS_TEXT.get(status, status)
-    created = time.strftime("%H:%M:%S", time.localtime(float(job.get("created_at") or 0)))
+    created = job_time_str(job.get("created_at"))
 
     st.markdown(f"### {icon} {label} · {job.get('title') or '제목 없음'}")
     bits = [f"작업 `{job['id']}`", created, job.get("format_label") or jm.format_label(job.get("format"))]
@@ -363,7 +382,7 @@ with st.expander(f"🗂 최근 작업 {len(recent_jobs)}건 (최대 {jm.DEFAULT_
     for j in recent_jobs:
         icon = STATUS_ICON.get(j.get("status"), "•")
         state = STATUS_TEXT.get(j.get("status"), j.get("status", ""))
-        when = time.strftime("%m-%d %H:%M", time.localtime(float(j.get("created_at") or 0)))
+        when = job_time_str(j.get("created_at"), "%m-%d %H:%M")
         is_now = current_job_id == j["id"]
         row_l, row_r = st.columns([4, 1])
         row_l.markdown(
@@ -425,15 +444,16 @@ uploaded_images = st.file_uploader(
 image_uploads: list[tuple[str, bytes]] = []
 dropped_images: list[str] = []
 for f in uploaded_images or []:
-    try:
-        data = f.getvalue()
-    except Exception:  # noqa: BLE001 — 업로드 읽기 실패로 앱이 죽지 않게
-        dropped_images.append(getattr(f, "name", "이미지"))
+    # UploadedFile은 한 번 read()하면 다음 read()가 빈 값이라 getvalue() 계열로 통일해서 읽는다
+    # (jobs.uploaded_file_bytes: getvalue → seek(0)+read → getbuffer 순서).
+    data = jm.uploaded_file_bytes(f)
+    if not data:
+        dropped_images.append(f"{getattr(f, 'name', '이미지')}(읽을 수 없음)")
         continue
     if not im.is_readable_image(data):
-        dropped_images.append(f.name)
+        dropped_images.append(getattr(f, "name", "이미지"))
         continue
-    image_uploads.append((f.name, data))
+    image_uploads.append((getattr(f, "name", "") or "image", data))
 
 if dropped_images:
     st.error("이미지로 열 수 없어 제외한 파일: " + ", ".join(dropped_images))
@@ -628,10 +648,11 @@ else:
             st.session_state["_last_uploaded_script_digest"] = digest
             text, decode_error = _decode_script_upload(uploaded_bytes)
             parse_error = None
+            upload_notes: list[str] = []
             if text is not None:
                 try:
-                    json.loads(text)
-                except json.JSONDecodeError as exc:
+                    _, upload_notes = sj.parse_script_json(text)
+                except sj.ScriptJSONError as exc:
                     parse_error = exc
 
             if decode_error:
@@ -639,13 +660,14 @@ else:
             elif parse_error is not None:
                 st.error(
                     f"📂 '{uploaded_script.name}' 파일이 JSON 형식이 아닙니다 "
-                    f"({parse_error.msg}, {parse_error.lineno}번째 줄). 대본 JSON 파일만 올려 주세요."
+                    f"({parse_error.line}번째 줄).\n\n{parse_error.detail()}"
                 )
             else:
                 st.session_state["script_json"] = text
                 st.session_state.pop("_script_clear_note", None)
+                fixed = f" (형식 {len(upload_notes)}곳 자동 보정)" if upload_notes else ""
                 st.session_state["_script_upload_note"] = (
-                    f"📂 '{uploaded_script.name}' 파일에서 대본을 불러왔습니다."
+                    f"📂 '{uploaded_script.name}' 파일에서 대본을 불러왔습니다{fixed}."
                 )
                 st.rerun()
 
@@ -684,10 +706,19 @@ if preset is not None:
 # ── 3) 대본 분량 미리보기 ───────────────────────────────────────────────
 parsed_cfg = None
 stats = None
-try:
-    parsed_cfg = json.loads(json_input)
-except json.JSONDecodeError:
-    parsed_cfg = None
+# 2026-12-12: json.loads 대신 관대한 파서(script_json)를 씁니다 — 끝 쉼표·스마트 따옴표·코드블록·
+# 이스케이프 안 된 따옴표도 읽고, 정말 못 읽을 때만 어느 줄이 문제인지 알려 줍니다.
+script_notes: list[str] = []
+script_error = None
+if json_input.strip():
+    try:
+        parsed_cfg, script_notes = sj.parse_script_json(json_input)
+    except sj.ScriptJSONError as exc:
+        script_error = exc
+        parsed_cfg = None
+
+if script_notes:
+    st.caption("🔧 대본에서 찾은 형식 문제를 자동으로 고쳐 읽었습니다 — " + " · ".join(script_notes))
 
 if isinstance(parsed_cfg, dict) and parsed_cfg.get("scenes"):
     try:
@@ -722,7 +753,13 @@ if isinstance(parsed_cfg, dict) and parsed_cfg.get("scenes"):
 
 if st.button("영상 만들기", type="primary", use_container_width=True, key="start_job"):
     if not isinstance(parsed_cfg, dict):
-        st.error("대본(JSON) 형식이 올바르지 않습니다. 쉼표·따옴표를 확인해 주세요.")
+        if script_error is not None:
+            st.error("대본(JSON) 형식이 올바르지 않습니다.\n\n" + script_error.detail())
+        else:
+            st.error(
+                "대본(JSON) 형식이 올바르지 않습니다.\n\n"
+                "📌 대본은 { }(객체) 하나여야 합니다. 대본 전체를 다시 복사해 붙여넣어 주세요."
+            )
     elif not [sc for sc in (parsed_cfg.get("scenes") or []) if sc]:
         st.error("scenes에 장면이 하나도 없습니다. 대본(JSON)을 확인해 주세요.")
     elif use_my_images and not image_uploads:
@@ -750,13 +787,24 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
         # 작업 폴더에 파일로 내려 두고 경로만 넘긴다(백그라운드 스레드에서도 접근 가능).
         image_paths: list[str] = []
         if use_my_images:
+            save_error = ""
             try:
                 image_paths = store.save_uploaded_images(job["id"], image_uploads)
-            except Exception as e:  # noqa: BLE001
-                image_paths = []
-                st.error(f"업로드 이미지를 임시 폴더에 저장하지 못했습니다: {e}")
+            except jm.ImageSaveError as e:
+                save_error = e.detail()
+            except Exception as e:  # noqa: BLE001 — 어떤 예외든 원인을 남긴다
+                save_error = f"{type(e).__name__}: {e}"
             if not image_paths:
-                store.fail(job["id"], "업로드 이미지를 임시 폴더에 저장하지 못했습니다. 다시 시도해 주세요.")
+                save_error = save_error or "저장된 이미지가 없습니다."
+                # 서버 로그(Streamlit Cloud → Manage app → Logs)에도 남겨 나중에 원인을 볼 수 있게
+                print(f"[ytm] {job['id']} 업로드 이미지 저장 실패: {save_error}", file=sys.stderr)
+                store.fail(
+                    job["id"],
+                    "업로드 이미지를 임시 폴더에 저장하지 못했습니다.\n\n"
+                    f"원인: {save_error}\n\n"
+                    "이미지를 줄이거나(장수·용량) 잠시 뒤 다시 시도해 주세요. "
+                    "계속되면 아래 '최근 작업'에서 지난 작업을 닫아 임시 폴더를 비워 주세요.",
+                )
                 st.rerun()
 
         thread = threading.Thread(
