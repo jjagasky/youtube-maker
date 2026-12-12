@@ -162,9 +162,33 @@ def build_prompt(scene_texts, image_count: int) -> str:
     )
 
 
-def build_parts(scene_texts, image_jpegs: list[bytes]) -> list[dict]:
+def build_group_prompt(scene_texts, image_count: int) -> str:
+    """이미지가 장면보다 많을 때 — '모든 이미지를 버리지 않고 장면별로 묶어' 달라는 프롬프트.
+
+    반환 형식: 장면 수만큼의 배열을 가진 배열(각 배열은 그 장면에 쓸 이미지 번호들).
+    """
+    scene_lines = "\n".join(f"- {t}" for t in scene_texts)
+    return (
+        "당신은 유튜브 영상 편집자입니다. 아래 장면(대본)들과 이미지들이 주어집니다.\n"
+        "이미지는 사용자가 올린 순서라 대본 흐름과 맞지 않을 수 있습니다.\n"
+        f"장면이 {len(scene_texts)}개, 이미지가 {image_count}장이므로 **올린 이미지를 하나도 버리지 않고** "
+        "장면마다 여러 장을 배정해 주세요.\n"
+        "**장면 순서대로, 그 장면에 쓸 이미지 번호를 배열로 묶은 JSON 배열(배열의 배열) 하나만** "
+        "출력하세요. 설명·코드블록·다른 글자는 쓰지 마세요.\n"
+        "규칙:\n"
+        f"- 바깥 배열 길이는 정확히 장면 수({len(scene_texts)})와 같아야 합니다.\n"
+        f"- 이미지 번호는 0부터 {image_count - 1}까지이며, 모든 번호를 중복 없이 한 번씩만 쓰세요.\n"
+        "- 각 장면의 배열 안에서는 그 장면 안에서 보여 줄 순서대로 번호를 나열하세요(보통 1~4장).\n"
+        "- 장면 하나에 최소 1장은 들어가야 하고, 장면 길이에 비해 너무 많은 장면이면 그 장면 몫을 늘리세요.\n"
+        "- 예시(장면 3개 · 이미지 7장): [[0, 1], [2, 3, 4], [5, 6]]\n\n"
+        f"[장면 {len(scene_texts)}개]\n{scene_lines}\n\n"
+        f"[이미지 {image_count}장] 아래에 순서대로 첨부합니다."
+    )
+
+
+def build_parts(scene_texts, image_jpegs: list[bytes], prompt: str | None = None) -> list[dict]:
     """요청 parts — 프롬프트 + (이미지 번호 텍스트, 이미지) 쌍."""
-    parts: list[dict] = [{"text": build_prompt(scene_texts, len(image_jpegs))}]
+    parts: list[dict] = [{"text": prompt or build_prompt(scene_texts, len(image_jpegs))}]
     for idx, jpeg in enumerate(image_jpegs):
         parts.append({"text": f"이미지 {idx}"})
         parts.append(inline_image_part(jpeg))
@@ -260,6 +284,135 @@ def fallback_mapping(scene_count: int, image_count: int) -> list[int]:
 
 # ── Gemini 호출 ─────────────────────────────────────────────────────────
 
+def fallback_groups(scene_count: int, image_count: int) -> list[list[int]]:
+    """올린 순서대로 이미지를 장면에 나눈다 — **이미지를 버리지 않는다**.
+
+    이미지 ≥ 장면이면 모든 이미지를 한 번씩 연속 배분하고(4장면·12장 → 3장씩),
+    이미지 < 장면이면 장면마다 1장씩 돌려 쓴다(순환).
+    """
+    scene_count = max(0, int(scene_count))
+    image_count = max(0, int(image_count))
+    if scene_count <= 0:
+        return []
+    if image_count <= 0:
+        return [[] for _ in range(scene_count)]
+    if image_count < scene_count:
+        return [[i % image_count] for i in range(scene_count)]
+    base, extra = divmod(image_count, scene_count)
+    groups: list[list[int]] = []
+    cursor = 0
+    for i in range(scene_count):
+        n = base + (1 if i < extra else 0)
+        groups.append(list(range(cursor, cursor + n)))
+        cursor += n
+    return groups
+
+
+def normalize_groups(raw, scene_count: int, image_count: int) -> tuple[list[list[int]] | None, bool]:
+    """모델 응답 → 장면별 이미지 번호 목록. 중복·범위를 고치고 **모든 이미지가 쓰이게** 채운다."""
+    if scene_count <= 0 or image_count <= 0 or not isinstance(raw, list) or not raw:
+        return None, False
+    repaired = False
+
+    if all(not isinstance(x, (list, tuple)) for x in raw):
+        # 장면 수만큼의 '대표 이미지' 배열로 답한 경우 → 남는 이미지를 뒤에서 채운다.
+        mapping, _ = _coerce(raw, scene_count, image_count)
+        if mapping is None:
+            return None, False
+        groups = [[m] for m in mapping]
+        repaired = True
+    else:
+        groups = []
+        for item in raw[:scene_count]:
+            idxs: list[int] = []
+            if isinstance(item, (list, tuple)):
+                for v in item:
+                    if isinstance(v, bool):
+                        continue
+                    if isinstance(v, int):
+                        idxs.append(v)
+                    elif isinstance(v, float) and float(v).is_integer():
+                        idxs.append(int(v))
+                    elif isinstance(v, str) and v.strip().lstrip("+-").isdigit():
+                        idxs.append(int(v.strip()))
+            else:
+                repaired = True
+            groups.append(idxs)
+        if len(groups) != scene_count:
+            repaired = True
+            while len(groups) < scene_count:
+                groups.append([])
+
+    # 범위 밖·중복 정리
+    seen: set = set()
+    for g in groups:
+        clean: list[int] = []
+        for v in g:
+            if not (0 <= int(v) < image_count) or int(v) in seen:
+                repaired = True
+                continue
+            seen.add(int(v))
+            clean.append(int(v))
+        g[:] = clean
+
+    # 빠진 이미지는 이미지가 가장 적은 장면부터 채워 **하나도 버리지 않는다**
+    missing = [i for i in range(image_count) if i not in seen]
+    if missing:
+        repaired = True
+        for v in missing:
+            target = min(range(len(groups)), key=lambda gi: (len(groups[gi]), gi))
+            groups[target].append(v)
+
+    # 빈 장면은 다른 장면에서 하나 가져와 채운다(장면마다 최소 1장)
+    for gi, g in enumerate(groups):
+        if g:
+            continue
+        donor = max(range(len(groups)), key=lambda gj: (len(groups[gj]), -gj))
+        if groups[donor]:
+            g.append(groups[donor].pop())
+            repaired = True
+    if image_count < scene_count:
+        for gi, g in enumerate(groups):
+            if not g:
+                g.append(gi % image_count)
+                repaired = True
+    return groups, repaired
+
+
+def _top_arrays(text: str) -> list:
+    """문자열에서 균형이 맞는 최상위 JSON 배열들을 순서대로 줍는다([[..],[..]]도 하나로)."""
+    out: list = []
+    depth = 0
+    start = -1
+    for i, ch in enumerate(text or ""):
+        if ch == "[":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                out.append(text[start:i + 1])
+                start = -1
+    return out
+
+
+def parse_groups(text: str, scene_count: int, image_count: int) -> tuple[list[list[int]] | None, bool]:
+    """모델 응답 → (장면별 이미지 번호 목록, 보정 여부). 해석 실패면 (None, False)."""
+    if not text or scene_count <= 0 or image_count <= 0:
+        return None, False
+    cleaned = re.sub(r"```[a-zA-Z]*", "", str(text)).replace("```", "").strip()
+    for chunk in _top_arrays(cleaned):
+        try:
+            data = json.loads(chunk)
+        except (ValueError, TypeError):
+            continue
+        groups, repaired = normalize_groups(data, scene_count, image_count)
+        if groups and any(groups):
+            return groups, repaired
+    return None, False
+
+
 def _error_detail(resp) -> str:
     """API 오류 응답에서 사람이 읽을 한 줄(키는 절대 담기지 않는다)."""
     try:
@@ -292,7 +445,7 @@ def _extract_text(payload: dict) -> str:
 
 
 def _call_gemini(scene_texts, images: list[str], api_key: str, timeout: float, post=None,
-                 models=None) -> tuple[str, str]:
+                 models=None, prompt: str | None = None) -> tuple[str, str]:
     """썸네일을 만들어 Gemini에 보내고 응답 텍스트를 받는다. 실패하면 ImageMatchError."""
     post = post or requests.post
     thumbs: list[bytes] = []
@@ -302,7 +455,7 @@ def _call_gemini(scene_texts, images: list[str], api_key: str, timeout: float, p
             raise ImageMatchError(f"이미지를 읽지 못했습니다: {str(path).split('/')[-1]}")
         thumbs.append(jpeg)
 
-    parts = build_parts(scene_texts, thumbs)
+    parts = build_parts(scene_texts, thumbs, prompt=prompt)
     last_error: Exception | None = None
 
     def _body(with_thinking: bool) -> dict:
@@ -357,13 +510,20 @@ def _call_gemini(scene_texts, images: list[str], api_key: str, timeout: float, p
 # ── 공개 API ────────────────────────────────────────────────────────────
 
 def match_images_to_scenes(scene_texts, image_paths, api_key: str = "", model: str | None = None,
-                           timeout: float = DEFAULT_TIMEOUT, log=None, post=None) -> dict:
-    """장면 목록 ↔ 업로드 이미지 순서를 맞춘다. 어떤 경우에도 예외를 밖으로 던지지 않는다."""
+                           timeout: float = DEFAULT_TIMEOUT, log=None, post=None,
+                           use_all_images: bool = True) -> dict:
+    """장면 목록 ↔ 업로드 이미지 순서를 맞춘다. 어떤 경우에도 예외를 밖으로 던지지 않는다.
+
+    use_all_images=True이고 이미지가 장면보다 많으면, 남는 이미지를 버리지 않고
+    장면마다 여러 장을 배정한 `groups`를 돌려준다(4장면·12장 → 장면당 3장).
+    """
     images = [str(p) for p in (image_paths or []) if p]
     texts = [str(t or "") for t in (scene_texts or [])]
     result = {
         "assignments": [],
         "mapping": [],
+        "groups": [],
+        "group_mapping": [],
         "images": images,
         "source": "none",
         "message": "",
@@ -380,20 +540,30 @@ def match_images_to_scenes(scene_texts, image_paths, api_key: str = "", model: s
         images = images[:MAX_IMAGES]
         result["images"] = images
     image_count = len(images)
+    group_mode = bool(use_all_images) and image_count > scene_count
 
-    def _fallback(message: str, error: str | None = None) -> dict:
-        mapping = fallback_mapping(scene_count, image_count)
+    def _apply(groups: list[list[int]], source: str, message: str, error=None, model=None) -> dict:
+        flat = [g[0] for g in groups]
         result.update(
-            mapping=mapping,
-            assignments=[images[i] for i in mapping],
-            source="fallback",
+            groups=[[images[i] for i in g] for g in groups],
+            group_mapping=groups,
+            mapping=flat,
+            assignments=[images[i] for i in flat],
+            source=source,
             message=message,
             error=error,
+            model=model,
         )
         return result
 
+    def _fallback(message: str, error: str | None = None) -> dict:
+        groups = (fallback_groups(scene_count, image_count) if group_mode
+                  else [[i] for i in fallback_mapping(scene_count, image_count)])
+        return _apply(groups, "fallback", message, error)
+
     if not str(api_key or "").strip():
-        return _fallback("Gemini 키가 없어 올린 순서대로 배치했습니다. "
+        extra = (f"이미지 {image_count}장을 장면 {scene_count}개에 나눠 모두 씁니다. " if group_mode else "")
+        return _fallback("Gemini 키가 없어 올린 순서대로 배치했습니다. " + extra +
                          "키를 넣으면 대본 흐름에 맞게 자동으로 정렬합니다.")
 
     if log:
@@ -402,14 +572,36 @@ def match_images_to_scenes(scene_texts, image_paths, api_key: str = "", model: s
         except Exception:
             pass
 
+    prompt = build_group_prompt(texts, image_count) if group_mode else None
     try:
         text, used_model = _call_gemini(texts, images, api_key, timeout, post=post,
-                                        models=(model,) if model else None)
+                                        models=(model,) if model else None, prompt=prompt)
     except ImageMatchError as exc:
         return _fallback(f"이미지 순서 자동 맞춤에 실패해 올린 순서대로 배치했습니다 ({exc}).", str(exc))
     except Exception as exc:  # noqa: BLE001 — 어떤 오류든 제작은 계속돼야 한다
         return _fallback("이미지 순서 자동 맞춤에 실패해 올린 순서대로 배치했습니다 "
                          f"({type(exc).__name__}).", str(exc))
+
+    if group_mode:
+        groups, repaired = parse_groups(text, scene_count, image_count)
+        if groups is None:
+            # 중첩 배열이 아니라 평범한 배열로 답한 경우도 살린다.
+            mapping, _rep = parse_mapping(text, scene_count, image_count)
+            if mapping is None:
+                return _fallback("Gemini 응답을 해석하지 못해 올린 순서대로 배치했습니다.", "parse_failed")
+            groups, repaired = normalize_groups(mapping, scene_count, image_count)
+            if not groups:
+                return _fallback("Gemini 응답을 해석하지 못해 올린 순서대로 배치했습니다.", "parse_failed")
+        extra = ""
+        if image_count > scene_count:
+            extra = f" 남는 이미지 {image_count}장도 장면마다 나눠 모두 사용합니다."
+        return _apply(
+            groups,
+            "ai_repaired" if repaired else "ai",
+            f"Gemini({used_model})가 이미지 {image_count}장을 장면 {scene_count}개 흐름에 맞춰 배치했습니다."
+            + extra + (" 일부 값은 자동으로 보정했습니다." if repaired else ""),
+            model=used_model,
+        )
 
     mapping, repaired = parse_mapping(text, scene_count, image_count)
     if mapping is None:
@@ -418,6 +610,8 @@ def match_images_to_scenes(scene_texts, image_paths, api_key: str = "", model: s
     result.update(
         mapping=mapping,
         assignments=[images[i] for i in mapping],
+        groups=[[images[i]] for i in mapping],
+        group_mapping=[[i] for i in mapping],
         source="ai_repaired" if repaired else "ai",
         model=used_model,
         message=(

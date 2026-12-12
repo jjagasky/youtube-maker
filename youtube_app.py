@@ -9,9 +9,14 @@
   입력창 없이 자동으로 사용합니다(입력창에 새 키를 넣으면 그 키가 우선).
 - 📂 대본 .json 파일 업로드: 새 파일일 때만 한 번 채우고, 깨진 파일은 경고만 띄웁니다
 - 🖼️ [v6] 장면 이미지 직접 업로드: 여러 장 올리면 장면마다 천천히 줌/패닝(Ken Burns)하고
-  장면 사이를 fade(0.5초)로 이어 붙여 사진이 영상처럼 흐릅니다. 순서가 뒤죽박죽이어도
-  Gemini AI(선택)가 대본 흐름에 맞춰 배치하고, 키가 없으면 올린 순서대로 안전하게 폴백합니다.
+  컷 사이를 fade(0.5초)로 이어 붙여 사진이 영상처럼 흐릅니다. 이미지가 장면보다 많으면
+  **버리지 않고** 장면마다 여러 컷으로 나눠 모두 씁니다(4장면·12장 → 장면당 3컷).
+  순서가 뒤죽박죽이어도 Gemini AI(선택)가 대본 흐름에 맞춰 배치하고, 키가 없으면 올린 순서대로 배치합니다.
   이 모드에서는 Pixabay/Pexels 키가 없어도 됩니다.
+- [v7] 화면 맨 위 초록 배지(`내 유튜브 채널`)·상단 제목 띠는 **기본으로 그리지 않습니다**(체크박스로만 켬).
+  `STEP 1 ·` 같은 씬 번호 라벨도 없습니다.
+- [v7] 자막은 장면 통째가 아니라 **실제 대사 문장마다** 그 문장이 말해지는 시각에 맞춰 갈아 끼웁니다.
+  좌우 여백을 두고 자동 줄바꿈(최대 3줄)하며, 쇼츠 하단 UI(약 220px)를 침범하지 않는 위치에 깔립니다.
 - 한 장면(STEP) 안에서도 2~3컷 이상으로 잘라 화면이 자주 바뀝니다
 - 음성은 문장 단위로 합성해 실제 오디오 길이에 영상 길이를 1:1로 맞춥니다
 - API 키가 없거나 검색 결과가 없을 때는 다크 그라데이션 카드 배경으로 자동 대체
@@ -197,10 +202,15 @@ def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> 
             for w in job.get("warnings") or []:
                 st.warning(w)
             if meta.get("image_mode"):
-                bits = [f"업로드 이미지 {meta.get('image_count', 0)}장"]
+                bits = [f"업로드 이미지 {meta.get('images_used') or meta.get('image_count', 0)}장 모두 사용"]
+                if meta.get("scene_cuts"):
+                    bits.append("장면별 컷 " + "·".join(str(n) for n in meta["scene_cuts"]))
                 if meta.get("transitions"):
-                    bits.append(f"장면 전환 {meta.get('transition') or 'fade'} {meta['transitions']}회")
+                    bits.append(f"컷 전환 {meta.get('transition') or 'fade'} {meta['transitions']}회")
                 st.caption(" · ".join(bits))
+            if meta.get("subtitle_blocks"):
+                st.caption(f"자막: 실제 대사 {meta['subtitle_blocks']}개 구간에 맞춰 표시 · "
+                           f"상단 배너 {'표시' if meta.get('top_banner') else '없음'}")
             if meta.get("image_note"):
                 st.caption(meta["image_note"])
             if not (job.get("warnings") or []) and meta.get("duration"):
@@ -424,6 +434,15 @@ fmt = ve.FORMATS[format_key]
 st.caption(f"출력: **{fmt['width']}×{fmt['height']} · 30fps** · 길이 제한 없음 "
            f"(대본·음성 전체 길이가 그대로 영상 길이가 됩니다)")
 
+# 상단 배지·제목 띠는 기본으로 그리지 않는다(화면이 가려지거나 잘리지 않게).
+show_top_banner = st.checkbox(
+    "상단 제목 배너 표시 (기본: 꺼짐)",
+    value=False,
+    key="show_top_banner",
+    help="켜면 화면 위쪽에 채널 배지와 영상 제목을 얹습니다. 기본값은 꺼짐이라 "
+         "사진·영상이 가려지지 않고, 자막만 아래쪽에 깔립니다.",
+)
+
 # ── 1-b) 내 이미지로 만들기 (선택) ─────────────────────────────────────
 # 업로드한 이미지를 장면마다 천천히 움직이고(Ken Burns) fade로 잇는다.
 # 순서가 뒤죽박죽이어도 Gemini 비전이 대본 흐름에 맞춰 다시 배치한다(키가 없으면 올린 순서).
@@ -459,7 +478,8 @@ if dropped_images:
     st.error("이미지로 열 수 없어 제외한 파일: " + ", ".join(dropped_images))
 
 if image_uploads:
-    st.caption(f"업로드한 이미지 **{len(image_uploads)}장** — AI 자동 맞춤을 끄면 이 순서 그대로 배치됩니다.")
+    st.caption(f"업로드한 이미지 **{len(image_uploads)}장** — 올린 이미지는 버리지 않고 장면에 나눠 **모두** 씁니다"
+               "(예: 4장면·12장 → 장면당 3컷). AI 자동 맞춤을 끄면 이 순서 그대로 배치됩니다.")
     cols = st.columns(4)
     for i, (name, data) in enumerate(image_uploads[:8]):
         with cols[i % 4]:
@@ -693,7 +713,7 @@ auto_clear_script = st.checkbox(
          "대본 형식이 잘못돼 제작이 시작되지 않았을 때는 그대로 남겨 두어 오타를 고칠 수 있습니다.",
 )
 
-overrides = {"tone": tone, "format": format_key}
+overrides = {"tone": tone, "format": format_key, "show_top_banner": show_top_banner}
 if preset is not None:
     overrides.update(
         {

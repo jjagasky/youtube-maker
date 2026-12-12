@@ -1,6 +1,17 @@
 """
-영상 제작 엔진 (Streamlit 비의존) — v6
+영상 제작 엔진 (Streamlit 비의존) — v7
 ================================================================
+2026-12-12 개편 (사용자 요청 ①~③)
+ ① 상단 오버레이 제거: 채널 배지(`내 유튜브 채널`)·상단 제목 띠를 **기본으로 그리지 않는다**.
+    화면이 가려지거나 잘리는 문제를 원천 차단한다. 필요할 때만 `show_top_banner`로 켠다(기본 False).
+ ② 자막을 실제 대사와 1:1로 맞춘다: 한 장면(STEP)의 긴 나레이션을 통째로 띄우지 않고,
+    TTS를 만든 문장 단위 타임스탬프로 **문장/구절마다 자막을 갈아 끼운다**(enable 창).
+    `STEP 1 ·` 같은 씬 번호·라벨은 완전히 없앴다(제목/헤딩도 기본 미표시).
+    자막은 좌우 여백 + 자동 줄바꿈(최대 3줄)으로 화면 밖 잘림이 없고,
+    쇼츠 하단 UI(약 220px)를 침범하지 않는 위치(아래에서 232px 위)에 놓는다.
+ ③ 올린 이미지를 버리지 않는다: 이미지 수 > 장면 수이면 장면마다 여러 컷을 배정해
+    **모든 이미지**를 Ken Burns + xfade로 사용한다(4장면·12장 → 장면당 3컷).
+
 2026-12-11 추가: 내 이미지 여러 장 업로드 모드
  - `image_paths`를 주면 스톡 영상 없이(키 없이) 업로드 이미지로 영상을 만든다.
  - 장면 하나에 이미지 한 장: 천천히 줌인/줌아웃·좌우 패닝(Ken Burns)을 번갈아 적용해
@@ -133,11 +144,19 @@ LONGFORM_DEFAULTS = {
 YOUTUBE_SHORTS_MAX_SECONDS = vt.YOUTUBE_SHORTS_MAX_SECONDS
 
 # ── 업로드 이미지 모드: Ken Burns 모션 · 장면 전환 ──────────────────────
-# 장면마다 이 순서로 모션을 돌려 쓴다(같은 이미지가 다시 나와도 다르게 움직이게).
+# 컷마다 이 순서로 모션을 돌려 쓴다(같은 이미지가 다시 나와도 다르게 움직이게).
 IMAGE_MOTIONS = ("zoom_in", "pan_right", "zoom_out", "pan_left")
 XFADE_SECONDS = 0.5          # 장면 사이 크로스페이드 길이
 XFADE_TRANSITION = "fade"    # xfade 전환 종류(fade = dissolve 느낌)
 XFADE_MAX_INPUTS = 6         # 한 ffmpeg 실행에 동시에 여는 클립 수(메모리 보호)
+IMAGE_CUT_MIN_SECONDS = 0.8  # 이미지 컷 하나의 최소 길이(너무 잘게 쪼개지 않게)
+
+# ── 자막(대사) ──────────────────────────────────────────────────────────
+# 2026-12-12: 자막은 '장면당 한 번'이 아니라 '실제 대사 문장마다' 갈아 끼운다.
+#  - 화면 위쪽(초록 배지·제목)은 기본으로 그리지 않는다.
+#  - 'STEP 1 ·' 같은 씬 번호 라벨은 어디에도 쓰지 않는다.
+#  - 쇼츠는 하단 UI(약 220px)를 침범하지 않도록 아래에서 232px 위에 놓는다.
+SUBTITLE_MAX_LINES = 3       # 한 번에 보여 줄 자막 최대 줄 수(넘으면 구절로 나눈다)
 
 _GENERIC_QUERIES = [
     "nature landscape",
@@ -201,8 +220,223 @@ def overlay_size(mode: str, width: int | None = None, height: int | None = None)
     return (1080, 1920) if mode == "shorts" else (1920, 1080)
 
 
+# ── 자막(대사) 레이아웃 ──────────────────────────────────────────────────
+
+def subtitle_layout(mode: str, width: int, height: int) -> dict:
+    """자막 글자 크기·줄 간격·좌우 여백·안전 여백(px)을 프레임 높이에 비례해 계산한다.
+
+    기준: 쇼츠는 높이 1920, 롱폼은 높이 1080에서 아래 값을 쓰고, 다른 해상도에서는
+    같은 비율로 줄인다. `bottom`은 화면 아래에서 자막 블록 바닥까지의 거리로,
+    쇼츠는 하단 UI(약 220px)와 겹치지 않게 232px를 둔다.
+    """
+    if mode == "shorts":
+        base = {"font": 58, "line": 80, "margin_x": 96, "bottom": 232,
+                "pad_x": 30, "pad_y": 14, "stroke": 3}
+    else:
+        base = {"font": 54, "line": 76, "margin_x": 110, "bottom": 44,
+                "pad_x": 26, "pad_y": 12, "stroke": 3}
+    s = float(height) / (1920.0 if mode == "shorts" else 1080.0)
+    out = {k: max(1, int(round(v * s))) for k, v in base.items()}
+    out["max_width"] = max(160, int(width) - 2 * out["margin_x"])
+    out["width"], out["height"] = int(width), int(height)
+    out["radius"] = max(2, int(round(16 * s)))
+    return out
+
+
+def _wrap_lines(text: str, font, max_width: int) -> list[str]:
+    """글자 폭을 재서 줄바꿈한다(그리는 객체 없이도 동작)."""
+    measure = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    return wrap_text(measure, text, font, max_width)
+
+
+def subtitle_chunks(mode: str, text: str, width: int | None = None, height: int | None = None,
+                    max_lines: int = SUBTITLE_MAX_LINES) -> list[str]:
+    """긴 문장을 '한 번에 최대 max_lines줄'이 되도록 구절 단위로 나눈다.
+
+    문장이 짧으면 그대로 한 덩이를 돌려주고, 길면 단어 경계에서 끊어 여러 덩이로 만든다.
+    (TTS는 문장 단위로 만들되, 화면에는 구절마다 갈아 끼워 한 화면이 글자로 덮이지 않게 한다.)
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    W, H = overlay_size(mode, width, height)
+    lay = subtitle_layout(mode, W, H)
+    font = get_font(bold=True, size=lay["font"])
+    if len(_wrap_lines(text, font, lay["max_width"])) <= max_lines:
+        return [text]
+
+    tokens = [t for t in re.split(r"\s+", text) if t]
+    chunks: list[str] = []
+    current = ""
+    for tok in tokens:
+        trial = (current + " " + tok).strip()
+        if current and len(_wrap_lines(trial, font, lay["max_width"])) > max_lines:
+            chunks.append(current)
+            current = tok
+        else:
+            current = trial
+    if current:
+        chunks.append(current)
+
+    # 한 단어가 너무 길어 여전히 max_lines를 넘으면 글자 수 기준으로 한 번 더 자른다.
+    per_line = max(4, lay["max_width"] // max(1, lay["font"]))
+    limit = max(4, per_line * max_lines)
+    fixed: list[str] = []
+    for ch in chunks:
+        if len(_wrap_lines(ch, font, lay["max_width"])) <= max_lines or len(ch) <= limit:
+            fixed.append(ch)
+            continue
+        for i in range(0, len(ch), limit):
+            part = ch[i:i + limit]
+            if part.strip():
+                fixed.append(part.strip())
+    return fixed or [text]
+
+
+def render_subtitle_png(mode: str, text: str, save_path, width: int | None = None,
+                        height: int | None = None, max_lines: int = SUBTITLE_MAX_LINES) -> str:
+    """대사 한 덩이를 그린 투명 PNG — 아래쪽에 좌우 여백을 두고 줄바꿈해 그린다.
+
+    상단 배지·제목·STEP 라벨은 그리지 않는다. 글자마다 얇은 검은 테두리와
+    글자 폭에 딱 맞는 반투명 받침을 넣어 어떤 사진 위에서도 읽히게 한다.
+    """
+    W, H = overlay_size(mode, width, height)
+    lay = subtitle_layout(mode, W, H)
+    font = get_font(bold=True, size=lay["font"])
+    measure = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+    lines = [ln for ln in wrap_text(measure, (text or "").strip(), font, lay["max_width"]) if ln.strip()]
+    lines = lines[:max_lines] or [""]
+
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    widths = []
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=lay["stroke"])
+        widths.append((bbox[2] - bbox[0], bbox[3] - bbox[1]))
+    block_w = max(w for w, _h in widths) if widths else 0
+    block_top = H - lay["bottom"] - lay["line"] * len(lines)
+    block_bottom = H - lay["bottom"]
+    draw.rounded_rectangle(
+        [(W - block_w) // 2 - lay["pad_x"], block_top - lay["pad_y"],
+         (W + block_w) // 2 + lay["pad_x"], block_bottom + lay["pad_y"]],
+        radius=lay["radius"], fill=(8, 12, 22, 138),
+    )
+    for i, line in enumerate(lines):
+        center_y = block_top + lay["line"] * i + lay["line"] // 2
+        draw.text((W // 2, center_y), line, font=font, anchor="mm",
+                  fill=(253, 224, 71, 255), stroke_width=lay["stroke"], stroke_fill=(10, 12, 20, 235))
+    img.save(save_path)
+    return save_path
+
+
+def build_subtitle_blocks(mode: str, scene_audio: list[dict], fps: int,
+                          width: int | None = None, height: int | None = None,
+                          max_lines: int = SUBTITLE_MAX_LINES) -> list[list[dict]]:
+    """씬별 자막 블록 — 실제 대사 문장의 실측 시각을 프레임 구간으로 바꿔 1:1로 맞춘다.
+
+    scene_audio[i]["cues"] = [{"text", "start", "end"}]  (초, 씬 시작 기준)
+    반환: [[{"text", "start"(프레임), "end"(프레임)}, ...], ...]
+    첫 블록은 0프레임에서, 마지막 블록은 씬 끝 프레임까지 이어져 자막이 깜빡이지 않는다.
+    """
+    blocks_all: list[list[dict]] = []
+    for sa in scene_audio or []:
+        frames = max(1, int(sa.get("frames") or 1))
+        limit_sec = frames / float(fps)
+        raw: list[dict] = []
+        for cue in sa.get("cues") or []:
+            text = str(cue.get("text") or "").strip()
+            if not text:
+                continue
+            start = max(0.0, float(cue.get("start") or 0.0))
+            end = max(start, float(cue.get("end") or start))
+            end = min(end, limit_sec)
+            start = min(start, max(0.0, limit_sec - 1.0 / fps))
+            chunks = subtitle_chunks(mode, text, width, height, max_lines) or [text]
+            span = max(0.0, end - start)
+            total_chars = sum(len(c) for c in chunks) or 1
+            cursor = start
+            for ch in chunks:
+                share = span * (len(ch) / total_chars)
+                raw.append({"text": ch, "start": cursor, "end": cursor + share})
+                cursor += share
+
+        blocks: list[dict] = []
+        for item in raw:
+            sf = int(round(item["start"] * fps))
+            ef = int(round(item["end"] * fps))
+            sf = max(0, min(frames - 1, sf))
+            ef = max(sf + 1, min(frames, ef))
+            blocks.append({"text": item["text"], "start": sf, "end": ef})
+
+        # 자막이 비는 구간이 없도록 앞뒤를 이어 붙이고, 단조 증가를 보장한다.
+        for i, b in enumerate(blocks):
+            if i == 0:
+                b["start"] = 0
+            if i + 1 < len(blocks):
+                b["end"] = blocks[i + 1]["start"]
+            else:
+                b["end"] = frames
+        for i in range(1, len(blocks)):
+            if blocks[i]["start"] <= blocks[i - 1]["start"]:
+                blocks[i]["start"] = blocks[i - 1]["start"] + 1
+            if blocks[i]["end"] <= blocks[i]["start"]:
+                blocks[i]["end"] = min(frames, blocks[i]["start"] + 1)
+        blocks_all.append(blocks)
+    return blocks_all
+
+
+def cue_windows(blocks: list[dict], start_frame: int, frames: int,
+                fps: int) -> list[tuple]:
+    """한 클립에 겹치는 자막 블록 → [(블록 번호, 시작초, 끝초)] — 클립 시작 기준 상대 시각."""
+    wins: list[tuple] = []
+    start_frame = int(start_frame)
+    frames = int(frames)
+    for i, b in enumerate(blocks or []):
+        a = max(int(b["start"]), start_frame)
+        z = min(int(b["end"]), start_frame + max(1, frames))
+        if z <= a:
+            continue
+        wins.append((i, (a - start_frame) / float(fps), (z - start_frame) / float(fps)))
+    return wins
+
+
+def plan_image_cuts(scene_frames: int, n_cuts: int, cue_starts: list[int] | None = None,
+                    fps: int = DEFAULT_FPS) -> list[int]:
+    """장면 프레임 수를 이미지 장수(n_cuts)만큼 나눈 컷 길이 목록(합 = scene_frames).
+
+    균등 분할을 기본으로 하되, 자막(문장)이 시작하는 프레임이 가까우면 그 경계로
+    맞춰 말과 화면 전환이 같은 박자에 떨어지게 한다.
+    """
+    total = max(1, int(scene_frames))
+    n = max(1, min(int(n_cuts), total))
+    if n == 1:
+        return [total]
+    ideal = total / float(n)
+    starts = sorted({int(c) for c in (cue_starts or []) if 0 < int(c) < total})
+    bounds = [0]
+    for k in range(1, n):
+        target = k * ideal
+        pick = None
+        if starts:
+            near = min(starts, key=lambda c: abs(c - target))
+            if abs(near - target) <= ideal * 0.34 and near > bounds[-1]:
+                pick = near
+        b = int(round(target if pick is None else pick))
+        b = max(bounds[-1] + 1, min(total - (n - k), b))
+        bounds.append(b)
+    bounds.append(total)
+    return [b - a for a, b in zip(bounds, bounds[1:])]
+
+
 def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, total_scenes, save_path,
-                       transparent=False, width=None, height=None, photo=False):
+                       transparent=False, width=None, height=None, photo=False,
+                       show_top: bool = False, show_heading: bool = False, show_subtitle: bool = True):
+    """오버레이/카드 배경 PNG 한 장을 그린다.
+
+    기본값(2026-12-12 개편): **상단 배지·제목 띠를 그리지 않고(show_top=False)**, 씬 제목·
+    `STEP n ·` 라벨도 그리지 않는다(show_heading=False). 자막은 실제 대사를 문장마다
+    갈아 끼우는 `render_subtitle_png`가 맡으므로 엔진에서는 show_subtitle=False로 쓴다.
+    """
     W, H = overlay_size(mode, width, height)
     # 9:16은 1920높이, 16:9는 1080높이를 기준으로 모든 좌표·폰트를 비례 축소한다.
     # (1080×1920 / 1920×1080은 배율 1.0 → 기존 레이아웃과 픽셀 단위로 동일)
@@ -214,14 +448,20 @@ def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, 
     if transparent:
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        if mode == "shorts":
-            # photo=True(업로드 이미지)면 띠를 얇게 해서 그림이 화면을 더 많이 차지하게 한다.
-            draw.rectangle([0, 0, W, px(400 if photo else 520)], fill=(10, 15, 30, 165))
-            draw.rectangle([0, px(1300 if photo else 1180), W, H], fill=(10, 15, 30, 185))
-        else:
-            # 16:9 가로: 상단 제목 띠 + 하단 자막 띠(아래 3분의 1). 쇼츠 레이아웃과 무관하게 설계.
-            draw.rectangle([0, 0, W, px(200 if photo else 240)], fill=(10, 15, 30, 160))
-            draw.rectangle([0, px(810 if photo else 760), W, H], fill=(10, 15, 30, 185))
+        if not (show_top or show_heading or show_subtitle):
+            img.save(save_path)
+            return save_path
+        if show_top:
+            if mode == "shorts":
+                # photo=True(업로드 이미지)면 띠를 얇게 해서 그림이 화면을 더 많이 차지하게 한다.
+                draw.rectangle([0, 0, W, px(400 if photo else 520)], fill=(10, 15, 30, 165))
+            else:
+                draw.rectangle([0, 0, W, px(200 if photo else 240)], fill=(10, 15, 30, 160))
+        if show_heading or show_subtitle:
+            if mode == "shorts":
+                draw.rectangle([0, px(1300 if photo else 1180), W, H], fill=(10, 15, 30, 185))
+            else:
+                draw.rectangle([0, px(810 if photo else 760), W, H], fill=(10, 15, 30, 185))
     else:
         img = Image.new("RGB", (W, H), (15, 23, 42))
         draw = ImageDraw.Draw(img)
@@ -232,52 +472,60 @@ def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, 
             b = int(42 + (72 - 42) * ratio)
             draw.line([(0, y), (W, y)], fill=(r, g, b))
 
+    if not (show_top or show_heading or show_subtitle):
+        img.save(save_path)
+        return save_path
+
     f_badge = get_font(bold=True, size=px(34 if mode == "shorts" else 30))
     f_title = get_font(bold=True, size=px(62 if mode == "shorts" else 50))
     f_head = get_font(bold=True, size=px(44 if mode == "shorts" else 40))
     f_sub = get_font(bold=True, size=px(52 if mode == "shorts" else 44))
 
     if mode == "shorts":
-        draw.rounded_rectangle([px(80), px(120), px(540), px(190)], radius=px(35), fill=(16, 185, 129, 255))
-        draw.text((px(310), px(155)), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
+        if show_top:
+            draw.rounded_rectangle([px(80), px(120), px(540), px(190)], radius=px(35), fill=(16, 185, 129, 255))
+            draw.text((px(310), px(155)), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
 
-        y_cursor = px(205 if photo else 230)
-        for line in title.split("\n"):
-            draw.text((px(80), y_cursor), line, font=f_title, fill=(255, 255, 255, 255))
-            y_cursor += px(80)
+            y_cursor = px(205 if photo else 230)
+            for line in title.split("\n"):
+                draw.text((px(80), y_cursor), line, font=f_title, fill=(255, 255, 255, 255))
+                y_cursor += px(80)
 
-        if not transparent:
+        if not transparent and (show_heading or show_subtitle):
             draw.rounded_rectangle([px(70), px(620), W - px(70), px(1120)], radius=px(32),
                                    fill=(30, 41, 59), outline=(51, 65, 85), width=max(1, px(3)))
 
-        draw.text((W // 2, px(1345 if photo else 1250)), f"STEP {scene_idx + 1} · {heading}", font=f_head,
-                  fill=(52, 211, 153, 255), anchor="mm")
-        sub_lines = wrap_text(draw, subtitle, f_sub, W - px(160))
-        sy = px(1425 if photo else 1360)
-        for sl in sub_lines:
-            draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
-            sy += px(74)
+        if show_heading and heading:
+            # 씬 번호(STEP)는 붙이지 않는다 — 대본 제목만 그린다.
+            draw.text((W // 2, px(1345 if photo else 1250)), heading, font=f_head,
+                      fill=(52, 211, 153, 255), anchor="mm")
+        if show_subtitle and subtitle:
+            sub_lines = wrap_text(draw, subtitle, f_sub, W - px(160))
+            sy = px(1425 if photo else 1360)
+            for sl in sub_lines:
+                draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
+                sy += px(74)
     else:
         # ── 16:9 가로 레이아웃 ──
-        # 상단: 채널 배지 + 제목(띠 안쪽), 하단: STEP 제목 + 자막(띠 안쪽).
-        if not transparent:
+        if not transparent and (show_heading or show_subtitle):
             # 배경 영상이 없을 때 비는 가운데를 쇼츠 카드처럼 채운다.
             draw.rounded_rectangle([px(200), px(300), W - px(200), px(700)], radius=px(28),
                                    fill=(30, 41, 59, 255), outline=(51, 65, 85, 255), width=max(1, px(3)))
-            draw.text((W // 2, px(500)), f"STEP {scene_idx + 1} / {total_scenes}", font=f_head,
+
+        if show_top:
+            draw.rounded_rectangle([px(80), px(50), px(500), px(110)], radius=px(30), fill=(16, 185, 129, 255))
+            draw.text((px(290), px(80)), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
+            draw.text((px(80), px(140)), title.replace("\n", " "), font=f_title, fill=(255, 255, 255, 255))
+
+        if show_heading and heading:
+            draw.text((W // 2, px(862 if photo else 815)), heading, font=f_head,
                       fill=(52, 211, 153, 255), anchor="mm")
-
-        draw.rounded_rectangle([px(80), px(50), px(500), px(110)], radius=px(30), fill=(16, 185, 129, 255))
-        draw.text((px(290), px(80)), channel_name, font=f_badge, fill=(255, 255, 255, 255), anchor="mm")
-        draw.text((px(80), px(140)), title.replace("\n", " "), font=f_title, fill=(255, 255, 255, 255))
-
-        draw.text((W // 2, px(862 if photo else 815)), heading, font=f_head,
-                  fill=(52, 211, 153, 255), anchor="mm")
-        sub_lines = wrap_text(draw, subtitle, f_sub, W - px(220))
-        sy = (px(938) if len(sub_lines) > 1 else px(962)) if photo else (px(895) if len(sub_lines) > 1 else px(925))
-        for sl in sub_lines:
-            draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
-            sy += px(60)
+        if show_subtitle and subtitle:
+            sub_lines = wrap_text(draw, subtitle, f_sub, W - px(220))
+            sy = (px(938) if len(sub_lines) > 1 else px(962)) if photo else (px(895) if len(sub_lines) > 1 else px(925))
+            for sl in sub_lines:
+                draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
+                sy += px(60)
 
     img.save(save_path)
     return save_path
@@ -568,8 +816,50 @@ def collect_scene_clips(api_key, keywords, need, need_dur, used_ids, workdir, pr
 
 # ── 클립 렌더 ───────────────────────────────────────────────────────────
 
-def render_segment(bg_path, bg_dur, overlay_path, frames, W, H, fps, out_path, crf=20, preset="veryfast") -> str:
-    """정확히 `frames`개(=frames/fps초) 프레임의 무음 비디오 클립 하나를 만든다."""
+def _enable_expr(t0: float, t1: float | None) -> str:
+    """자막 시간창 → ffmpeg overlay enable 식(따옴표로 감싸 쉼표를 보호)."""
+    start = max(0.0, float(t0 or 0.0))
+    if t1 is None:
+        return f"gte(t,{start:.4f})"
+    end = max(start, float(t1))
+    return f"gte(t,{start:.4f})*lt(t,{end:.4f})"
+
+
+def _overlay_chain(base_label: str, overlays, input_offset: int = 1) -> tuple[list[str], str]:
+    """베이스 라벨 위에 자막 PNG들을 시간창마다 얹는 filter_complex 체인을 만든다.
+
+    overlays: [(png 경로, 시작초, 끝초|None), ...] — 끝초 None이면 클립 끝까지 유지.
+    반환: (체인 목록, 최종 라벨) — enable 창으로 한 클립 안에서 대사가 바뀐다.
+    """
+    chains: list[str] = []
+    prev = base_label
+    items = [(str(p), t0, t1) for (p, t0, t1) in (overlays or [])]
+    for k, (_path, t0, t1) in enumerate(items):
+        idx = int(input_offset) + k
+        label = f"ov{k}"
+        chains.append(
+            f"[{prev}][{idx}:v]overlay=0:0:format=auto:enable='{_enable_expr(t0, t1)}'[{label}]"
+        )
+        prev = label
+    chains.append(f"[{prev}]format=yuv420p[outv]")
+    return chains, "outv"
+
+
+def _overlay_inputs(overlays) -> list[str]:
+    """자막 PNG를 ffmpeg 입력으로 여는 인수(-loop 1 -i ...)를 만든다."""
+    args: list[str] = []
+    for path, _t0, _t1 in (overlays or []):
+        args += ["-loop", "1", "-i", str(path)]
+    return args
+
+
+def render_segment(bg_path, bg_dur, overlays, frames, W, H, fps, out_path, crf=20, preset="veryfast",
+                   base_image: str | None = None) -> str:
+    """정확히 `frames`개(=frames/fps초) 프레임의 무음 비디오 클립 하나를 만든다.
+
+    overlays(자막 PNG + 시간창)를 순서대로 얹어 한 클립 안에서 대사가 바뀌게 한다.
+    bg_path가 없으면 base_image(카드 배경 PNG)를 천천히 줌해 쓴다.
+    """
     dur = frames / fps
     common_tail = [
         "-an", "-frames:v", str(frames),
@@ -579,43 +869,54 @@ def render_segment(bg_path, bg_dur, overlay_path, frames, W, H, fps, out_path, c
     ]
     if bg_path:
         src_len, speed = vt.plan_fill(bg_dur, dur)
-        vf = (
+        base = (
             f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
             f"crop={W}:{H},setsar=1,"
             f"trim=end={src_len:.4f},setpts=(PTS-STARTPTS)*{speed:.6f},"
-            f"fps={fps},format=yuv420p[bg];"
-            f"[bg][1:v]overlay=0:0:format=auto,format=yuv420p[v]"
+            f"fps={fps},format=yuv420p[base]"
         )
+        chains, label = _overlay_chain("base", overlays, 1)
         cmd = [
             ffmpeg_exe(), "-y",
             "-stream_loop", "-1", "-i", bg_path,
-            "-loop", "1", "-i", overlay_path,
-            "-filter_complex", vf, "-map", "[v]",
+            *_overlay_inputs(overlays),
+            "-filter_complex", ";".join([base] + chains), "-map", f"[{label}]",
             *common_tail,
         ]
         _run(cmd)
         return out_path
 
     # 배경 영상이 없을 때: 카드 배경 + 아주 느린 줌(정지 화면처럼 보이지 않게)
+    if not base_image:
+        raise RuntimeError("배경 영상도 카드 배경도 없어 클립을 만들 수 없습니다.")
     zoom = f"min(1.0+{0.045 / max(frames, 1):.8f}*on,1.05)"
-    vf = (
+    base = (
+        f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,"
         f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-        f":d={frames}:s={W}x{H}:fps={fps},format=yuv420p"
+        f":d={frames}:s={W}x{H}:fps={fps},format=yuv420p[base]"
     )
+    chains, label = _overlay_chain("base", overlays, 1)
     cmd = [
         ffmpeg_exe(), "-y",
-        "-loop", "1", "-i", overlay_path,
-        "-vf", vf,
+        "-loop", "1", "-i", base_image,
+        *_overlay_inputs(overlays),
+        "-filter_complex", ";".join([base] + chains), "-map", f"[{label}]",
         *common_tail,
     ]
     try:
         _run(cmd)
     except RuntimeError:
         # zoompan이 실패하는 환경이면 정지 카드라도 정확한 길이로 만든다.
+        base = (
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,"
+            f"fps={fps},format=yuv420p[base]"
+        )
+        chains, label = _overlay_chain("base", overlays, 1)
         cmd = [
             ffmpeg_exe(), "-y",
-            "-loop", "1", "-i", overlay_path,
-            "-vf", f"fps={fps},format=yuv420p",
+            "-loop", "1", "-i", base_image,
+            *_overlay_inputs(overlays),
+            "-filter_complex", ";".join([base] + chains), "-map", f"[{label}]",
             *common_tail,
         ]
         _run(cmd)
@@ -641,12 +942,12 @@ def _kenburns_expr(motion: str, frames: int) -> tuple[str, str, str]:
     return f"1.0+0.12*{p}", cx, cy    # 기본: 천천히 줌인
 
 
-def render_image_segment(image_path, overlay_path, frames, W, H, fps, out_path,
+def render_image_segment(image_path, overlays, frames, W, H, fps, out_path,
                          motion="zoom_in", crf=20, preset="veryfast") -> str:
     """업로드 이미지 한 장을 정확히 `frames`개 프레임의 Ken Burns 클립으로 만든다.
 
     이미지는 비율을 유지한 채 화면을 꽉 채우게(scale increase + crop) 자르고,
-    부드러운 줌·패닝을 준 뒤(zoompan) 투명 오버레이(배지·제목·자막)를 얹는다.
+    부드러운 줌·패닝을 준 뒤(zoompan) 자막 PNG들을 시간창마다 얹는다.
     흔들림을 줄이려고 원본을 2배 크기로 키운 뒤 zoompan 한다.
     """
     frames = max(1, int(frames))
@@ -658,25 +959,28 @@ def render_image_segment(image_path, overlay_path, frames, W, H, fps, out_path,
         "-pix_fmt", "yuv420p", "-r", str(fps), "-video_track_timescale", str(fps * 512),
         out_path,
     ]
-    motion_vf = (
+    base = (
         f"[0:v]scale={SW}:{SH}:force_original_aspect_ratio=increase,crop={SW}:{SH},setsar=1,"
-        f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={fps},format=yuv420p[img];"
-        f"[img][1:v]overlay=0:0:format=auto,format=yuv420p[v]"
+        f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={fps},format=yuv420p[base]"
     )
+    chains, label = _overlay_chain("base", overlays, 1)
     try:
-        _run([ffmpeg_exe(), "-y", "-loop", "1", "-i", image_path, "-loop", "1", "-i", overlay_path,
-              "-filter_complex", motion_vf, "-map", "[v]", *tail])
+        _run([ffmpeg_exe(), "-y", "-loop", "1", "-i", image_path,
+              *_overlay_inputs(overlays), "-filter_complex", ";".join([base] + chains),
+              "-map", f"[{label}]", *tail])
         return out_path
     except RuntimeError:
         pass
 
     # zoompan이 없는 ffmpeg이면: 모션은 잃어도 길이·자막이 정확한 정지 클립으로 만든다.
-    static_vf = (
+    base = (
         f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,"
-        f"fps={fps},format=yuv420p[img];[img][1:v]overlay=0:0:format=auto,format=yuv420p[v]"
+        f"fps={fps},format=yuv420p[base]"
     )
-    _run([ffmpeg_exe(), "-y", "-loop", "1", "-i", image_path, "-loop", "1", "-i", overlay_path,
-          "-filter_complex", static_vf, "-map", "[v]", *tail])
+    chains, label = _overlay_chain("base", overlays, 1)
+    _run([ffmpeg_exe(), "-y", "-loop", "1", "-i", image_path,
+          *_overlay_inputs(overlays), "-filter_complex", ";".join([base] + chains),
+          "-map", f"[{label}]", *tail])
     return out_path
 
 
@@ -900,6 +1204,7 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
     images = [str(p) for p in (image_paths or []) if p and os.path.exists(str(p))]
     use_images = bool(images)
     warnings: list[str] = []
+    overrides = overrides or {}
     fmt = resolve_format(cfg, overrides)
     mode = fmt["mode"]
     channel_name = cfg.get("channel_name", "내 유튜브 채널")
@@ -907,6 +1212,8 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
     scenes = [sc for sc in (cfg.get("scenes") or []) if sc]
     if not scenes:
         raise ValueError("scenes가 비어 있습니다. 대본(JSON)을 확인해 주세요.")
+    # 상단 배지·제목 띠는 기본으로 그리지 않는다(화면이 가려지거나 잘리는 문제 방지).
+    show_top = bool(overrides.get("show_top_banner", cfg.get("show_top_banner", False)))
 
     opts = resolve_options(cfg, overrides)
     fps = opts["fps"]
@@ -917,17 +1224,16 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
 
     with tempfile.TemporaryDirectory() as tmpdir:
         # ── 1) 씬별 TTS → 실측 길이 → 프레임 격자 확정 ──────────────────
-        scene_audio = []   # [(pcm_bytes, cue_times, frames)]
+        scene_audio = []   # [{"pcm", "cues":[{"text","start","end"}], "frames"}]
         for idx, sc in enumerate(scenes):
             _progress(progress, 0.03 + 0.42 * idx / total, f"장면 {idx + 1}/{total} 음성 합성 중...")
             sentences = scene_sentences(sc)
             chunks = [silence(opts["scene_lead"])]
-            cues: list[float] = []
+            cues: list[dict] = []
             t = float(opts["scene_lead"])
             for si, sent in enumerate(sentences):
                 if not sent.strip():
                     continue
-                cues.append(round(t, 4))
                 pct = opts["rate_pct"] + (rate_jitter * ((si % 3) - 1))  # 0, +1, -1 …
                 mp3 = os.path.join(tmpdir, f"tts_{idx}_{si}.mp3")
                 wav = os.path.join(tmpdir, f"tts_{idx}_{si}.wav")
@@ -941,8 +1247,11 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                     )
                 decode_to_wav(mp3, wav)
                 data = read_pcm(wav)
+                # 문장이 실제로 말해지는 구간을 초 단위로 남긴다 → 자막 1:1 동기의 근거
+                span = len(data) / 2 / AUDIO_RATE
+                cues.append({"text": sent, "start": round(t, 4), "end": round(t + span, 4)})
                 chunks.append(data)
-                t += len(data) / 2 / AUDIO_RATE
+                t += span
                 if si < len(sentences) - 1:
                     gap = opts["sentence_gap"] * (1.25 if vt.is_exclaiming(sent) else 1.0)
                     chunks.append(silence(gap))
@@ -970,15 +1279,62 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
         if abs(len(total_audio) / 2 / AUDIO_RATE - total_seconds) > 0.001:
             raise RuntimeError("오디오/비디오 길이 계산이 어긋났습니다.")
 
-        # ── 2) 클립 확보 ──────────────────────────────────────────────
+        # ── 2) 대사 자막 블록 · 클립 확보 ────────────────────────────────
         scene_frames = [sa["frames"] for sa in scene_audio]
         segment_paths: list[str] = []
         render_image_clips = None      # xfade 실패 시 다시 그릴 때 쓴다(이미지 모드)
         use_xfade = False
         image_info: dict = {}
+        clip_frames: list[int] = []
+
+        # 2-0) 자막: 실제 대사 문장의 실측 시각 → 프레임 구간 → PNG
+        _progress(progress, 0.45, "대사 자막을 문장 단위로 맞추는 중...")
+        subtitle_blocks = build_subtitle_blocks(mode, scene_audio, fps, W, H)
+        subtitle_count = sum(len(b) for b in subtitle_blocks)
+        sub_png_cache: dict[tuple, str] = {}
+
+        def subtitle_png(scene_i: int, block_i: int) -> str:
+            key = (scene_i, block_i)
+            if key not in sub_png_cache:
+                path = os.path.join(tmpdir, f"sub_{scene_i}_{block_i}.png")
+                render_subtitle_png(mode, subtitle_blocks[scene_i][block_i]["text"], path, W, H)
+                sub_png_cache[key] = path
+            return sub_png_cache[key]
+
+        # 상단 배지·제목 띠: 기본은 그리지 않는다(켰을 때만 클립 전체에 얹는다).
+        banner_png = None
+        if show_top:
+            banner_png = os.path.join(tmpdir, "banner.png")
+            render_overlay_png(mode, channel_name, title, "", "", 0, total, banner_png,
+                               transparent=True, width=W, height=H, photo=use_images,
+                               show_top=True, show_heading=False, show_subtitle=False)
+
+        def clip_overlays(scene_i: int, start_frame: int, content_frames: int,
+                          rendered_frames: int) -> list[tuple]:
+            """한 클립에 얹을 (자막 PNG, 시작초, 끝초) 목록 — 대사가 바뀌는 지점마다 교체."""
+            layers: list[tuple] = []
+            if banner_png:
+                layers.append((banner_png, 0.0, None))
+            wins = cue_windows(subtitle_blocks[scene_i], start_frame, content_frames, fps)
+            for k, (block_i, t0, t1) in enumerate(wins):
+                if k == len(wins) - 1 and int(rendered_frames) <= int(content_frames):
+                    t1 = None      # 클립 끝까지 그대로(겹침 여분 프레임이 없을 때)
+                layers.append((subtitle_png(scene_i, block_i), t0, t1))
+            return layers
+
+        card_png: list[str] = []       # 배경 클립이 없을 때 까는 카드 배경(한 번만 그림)
+
+        def get_card_png() -> str:
+            if not card_png:
+                path = os.path.join(tmpdir, "card.png")
+                render_overlay_png(mode, channel_name, title, "", "", 0, total, path,
+                                   transparent=False, width=W, height=H,
+                                   show_top=False, show_heading=False, show_subtitle=False)
+                card_png.append(path)
+            return card_png[0]
 
         if use_images:
-            # 2-1) 이미지 ↔ 장면 순서 매칭 (Gemini 비전 / 실패하면 올린 순서)
+            # 2-1) 이미지 ↔ 장면 매칭 (Gemini 비전 / 실패하면 올린 순서). 이미지가 남으면 모두 쓴다.
             _progress(progress, 0.46, "이미지 순서를 장면 흐름에 맞추는 중...")
             match = im.match_images_to_scenes(
                 im.scene_descriptions(scenes),
@@ -986,17 +1342,21 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 api_key=gemini_key if auto_match_images else "",
                 log=lambda msg: _progress(progress, 0.47, msg),
             )
-            assignments = list(match["assignments"])
-            if len(assignments) != total:   # 방어: 어떤 이유로든 맞지 않으면 올린 순서
-                assignments = [images[i % len(images)] for i in range(total)]
+            groups = [list(g) for g in (match.get("groups") or [])]
+            if len(groups) != total or any(not g for g in groups):
+                # 방어: 어떤 이유로든 장면 수와 맞지 않으면 올린 이미지를 고르게 나눠 다 쓴다.
+                groups = [[images[i] for i in g] for g in im.fallback_groups(total, len(images))]
                 match["source"] = "fallback"
                 match["message"] = "이미지 순서를 장면 수에 맞추지 못해 올린 순서대로 배치했습니다."
+
             # 렌더 전에 EXIF 회전 교정·축소(폰 사진이 누워 나오지 않게, 큰 이미지 메모리 절약)
             normalized: dict[str, str] = {}
-            for idx, src in enumerate(dict.fromkeys(assignments)):
+            for idx, src in enumerate(dict.fromkeys(p for g in groups for p in g)):
                 dst = os.path.join(tmpdir, f"src_{idx}.jpg")
                 normalized[src] = im.normalize_image(src, dst) or src
-            assignments = [normalized.get(src, src) for src in assignments]
+            scene_images = [[normalized.get(p, p) for p in g] for g in groups]
+            images_used = len({p for g in scene_images for p in g})
+
             if not auto_match_images:
                 match["message"] = ("이미지 순서 자동 맞춤을 껐습니다. 올린 순서대로 배치했습니다."
                                     if match.get("source") in ("fallback", "none") else match.get("message", ""))
@@ -1005,43 +1365,52 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
             image_info = {
                 "image_mode": True,
                 "image_count": len(images),
+                "images_used": images_used,
                 "image_source": match.get("source"),
                 "image_model": match.get("model"),
                 "image_note": match.get("message"),
             }
+            if images_used < len(images):
+                warnings.append(f"이미지 {len(images)}장 중 {images_used}장만 영상에 배치되었습니다.")
 
-            # 2-2) 장면 겹침(xfade) 계산 → 장면별 클립 렌더
+            # 2-2) 장면을 이미지 장수만큼 컷으로 나누고(자막 문장 경계에 맞춤) 모든 이미지를 쓴다
+            image_cuts: list[tuple] = []      # (장면 번호, 시작 프레임, 이 컷 프레임 수, 컷 번호)
+            for idx in range(total):
+                cue_starts = [b["start"] for b in subtitle_blocks[idx]]
+                lens = plan_image_cuts(scene_frames[idx], len(scene_images[idx]), cue_starts, fps)
+                start = 0
+                for k, length in enumerate(lens):
+                    image_cuts.append((idx, start, length, k))
+                    start += length
+                if start != scene_frames[idx] and image_cuts:
+                    # 안전: 합이 어긋나면 마지막 컷 길이를 보정해 총 길이를 맞춘다.
+                    s0, _, _, k = image_cuts[-1]
+                    image_cuts[-1] = (idx, s0, max(1, scene_frames[idx] - s0), k)
+
+            cut_frames = [c[2] for c in image_cuts]
             overlap = int(round(XFADE_SECONDS * fps))
-            use_xfade = vt.can_xfade(scene_frames, overlap)
-            if use_xfade:
-                clip_frames, _ = vt.plan_xfade(scene_frames, overlap)
-            else:
-                clip_frames = list(scene_frames)
+            shortest = min(cut_frames) if cut_frames else 0
+            if shortest <= overlap + 2:
+                overlap = max(1, min(overlap, max(1, (shortest - 1) // 2)))
+            use_xfade = vt.can_xfade(cut_frames, overlap)
+            clip_frames = vt.plan_xfade(cut_frames, overlap)[0] if use_xfade else list(cut_frames)
 
             def render_image_clips(frames_list, tag, note=""):
                 paths: list[str] = []
-                for idx in range(total):
-                    sc = scenes[idx]
-                    overlay = os.path.join(tmpdir, f"overlay_{idx}.png")
-                    render_overlay_png(
-                        mode=mode, channel_name=channel_name, title=title,
-                        heading=sc.get("heading", ""),
-                        subtitle=sc.get("subtitle", sc.get("narration", "")),
-                        scene_idx=idx, total_scenes=total, save_path=overlay,
-                        transparent=True, width=W, height=H, photo=True,
-                    )
-                    seg_path = os.path.join(tmpdir, f"img_{tag}_{idx}.mp4")
+                for j, (idx, start, content, k) in enumerate(image_cuts):
+                    imgs = scene_images[idx]
+                    layers = clip_overlays(idx, start, content, frames_list[j])
+                    seg_path = os.path.join(tmpdir, f"img_{tag}_{j}.mp4")
+                    motion = IMAGE_MOTIONS[j % len(IMAGE_MOTIONS)]
                     render_image_segment(
-                        assignments[idx], overlay, frames_list[idx], W, H, fps, seg_path,
-                        motion=IMAGE_MOTIONS[idx % len(IMAGE_MOTIONS)],
-                        crf=opts["crf"], preset=opts["preset"],
+                        imgs[k % len(imgs)], layers, frames_list[j], W, H, fps, seg_path,
+                        motion=motion, crf=opts["crf"], preset=opts["preset"],
                     )
                     paths.append(seg_path)
                     _progress(
                         progress,
-                        0.50 + (0.96 - 0.50) * len(paths) / max(total, 1),
-                        f"장면 {idx + 1}/{total} 이미지 {IMAGE_MOTIONS[idx % len(IMAGE_MOTIONS)]}"
-                        f" 모션 렌더링...{note}",
+                        0.50 + (0.96 - 0.50) * len(paths) / max(len(image_cuts), 1),
+                        f"장면 {idx + 1}/{total} 컷 {k + 1}/{len(imgs)} · {motion} 렌더링...{note}",
                     )
                 return paths
 
@@ -1053,7 +1422,8 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
             plans = []
             for idx, (sc, sa) in enumerate(zip(scenes, scene_audio)):
                 dur = sa["frames"] / fps
-                cuts = vt.plan_cuts(sa["cues"], dur, opts["cut_min"], opts["cut_max"])
+                cue_times = [c["start"] for c in sa["cues"]]
+                cuts = vt.plan_cuts(cue_times, dur, opts["cut_min"], opts["cut_max"])
                 words = [w for w in re.split(r"[,\s]+", str(sc.get("keyword", ""))) if len(w) > 1]
                 keywords = list(sc.get("keywords") or [])
                 if not keywords:
@@ -1069,37 +1439,28 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 pool.extend(c for c in clips if c["path"] not in {p["path"] for p in pool})
                 plans.append({"scene": sc, "cuts": cuts, "clips": clips, "frames": sa["frames"]})
 
-            # 3) 오버레이 + 컷별 세그먼트 렌더
+            # 3) 컷별 세그먼트 렌더 (배경 클립 + 대사 자막)
             cursor_frac = 0.74
             done_frames = 0
             for idx, plan in enumerate(plans):
-                sc = plan["scene"]
-                overlay = os.path.join(tmpdir, f"overlay_{idx}.png")
-                render_overlay_png(
-                    mode=mode,
-                    channel_name=channel_name,
-                    title=title,
-                    heading=sc.get("heading", ""),
-                    subtitle=sc.get("subtitle", sc.get("narration", "")),
-                    scene_idx=idx,
-                    total_scenes=total,
-                    save_path=overlay,
-                    transparent=bool(plan["clips"]),
-                    width=W,
-                    height=H,
-                )
                 bounds = vt.frame_bounds(plan["cuts"], plan["frames"], fps)
                 segs = vt.segment_frames(bounds)
+                start = 0
                 for k, frames in enumerate(segs):
+                    if frames <= 0:
+                        continue
                     clip = plan["clips"][k % len(plan["clips"])] if plan["clips"] else None
+                    layers = clip_overlays(idx, start, frames, frames)
                     seg_path = os.path.join(tmpdir, f"seg_{idx}_{k}.mp4")
                     render_segment(
                         clip["path"] if clip else None,
                         clip["duration"] if clip else 0.0,
-                        overlay, frames, W, H, fps, seg_path,
+                        layers, frames, W, H, fps, seg_path,
                         crf=opts["crf"], preset=opts["preset"],
+                        base_image=None if clip else get_card_png(),
                     )
                     segment_paths.append(seg_path)
+                    start += frames
                     done_frames += frames
                     _progress(
                         progress,
@@ -1107,21 +1468,28 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                         f"장면 {idx + 1} 컷 {k + 1}/{len(segs)} 렌더링...",
                     )
 
+        if use_images:
+            image_info["transitions"] = (len(segment_paths) - 1) if use_xfade else 0
+            image_info["transition"] = XFADE_TRANSITION if use_xfade else None
+            image_info["scene_cuts"] = [len(g) for g in scene_images]
+
         # ── 4) 합성: 30fps CFR로 한 번 더 정규화 + 음성 한 번만 먹싱 ──
         final_out = os.path.join(tmpdir, "final.mp4")
         if use_images and use_xfade:
-            _progress(progress, 0.96, "장면 전환(fade)으로 이어 붙이는 중...")
+            _progress(progress, 0.96, "컷 전환(fade)으로 이어 붙이는 중...")
             try:
                 assemble_xfade(segment_paths, clip_frames, audio_wav, fps, final_out,
                                crf=opts["crf"], preset=opts["preset"], overlap_frames=overlap,
                                workdir=tmpdir)
             except RuntimeError as exc:
                 # 이 ffmpeg이 xfade를 지원하지 않으면 겹침 없는 클립으로 다시 그려 컷으로 잇는다.
-                warnings.append(f"장면 전환을 부드럽게 잇지 못해 컷으로 이어 붙였습니다. ({exc})")
+                warnings.append(f"컷 전환을 부드럽게 잇지 못해 컷으로 이어 붙였습니다. ({exc})")
                 _progress(progress, 0.94, "전환 대신 컷으로 다시 렌더링하는 중...")
-                segment_paths = render_image_clips(scene_frames, "cut", note=" (컷 전환)")
-                clip_frames = list(scene_frames)
+                clip_frames = list(cut_frames)
+                segment_paths = render_image_clips(clip_frames, "cut", note=" (컷 전환)")
                 use_xfade = False
+                image_info["transitions"] = 0
+                image_info["transition"] = None
 
         if not (use_images and use_xfade):
             _progress(progress, 0.96, "최종 합성 중 (30fps · 오디오 동기화)...")
@@ -1159,8 +1527,6 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 "결과를 잘라서 올리지 말고 이 오류를 알려 주세요."
             )
         if meta is not None:
-            image_info["transitions"] = (total - 1) if (use_images and use_xfade) else 0
-            image_info["transition"] = XFADE_TRANSITION if (use_images and use_xfade) else None
             meta.update({
                 "format": fmt["key"],
                 "format_label": fmt["label"],
@@ -1174,9 +1540,14 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 "cuts": len(segment_paths),
                 "has_audio": info["has_audio"],
                 "youtube_shorts": vt.will_be_youtube_shorts(info["duration"], info["width"], info["height"]),
+                # 2026-12-12: 상단 배지는 기본 미표시, 자막은 실제 대사 문장 단위
+                "top_banner": bool(show_top),
+                "subtitle_mode": "dialogue",
+                "subtitle_blocks": subtitle_count,
             })
-            meta.update(image_info)
-            if not use_images:
+            if use_images:
+                meta.update(image_info)
+            else:
                 meta["image_mode"] = False
                 meta["image_count"] = 0
                 meta["image_source"] = None
