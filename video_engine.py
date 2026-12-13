@@ -121,6 +121,9 @@ TONE_PRESETS = {
 # 목소리 ID → 화면에 보여 줄 이름(완성 카드·안내 문구용)
 VOICE_LABELS = {voice: label for label, voice in VOICE_OPTIONS.items()}
 
+_HANGUL_RE = re.compile(r"[가-힣]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
 
 def voice_label(voice: str) -> str:
     """목소리 ID를 사람이 읽는 이름으로 — 목록에 없으면 ID 그대로."""
@@ -1213,16 +1216,23 @@ def resolve_format(cfg: dict | None = None, overrides: dict | None = None) -> di
 
 
 def is_english_script(cfg: dict) -> bool:
-    """대본이 영어인지 — 자막 언어 판별(`subtitles.script_language`)과 같은 규칙을 쓴다.
+    """대본이 영어인지 — 한국어 대본을 영어 목소리로 읽히지 않게 보수적으로 판단한다.
 
-    - JSON이 `"language": "en"`처럼 언어를 밝히면 그 값을 따른다.
-    - 밝히지 않았으면 장면에서 실제로 읽는 문장에 한글이 없고 영문이 대부분이면 영어로 본다.
-    목소리와 자막이 서로 다른 언어로 판단되지 않게 한 곳의 규칙만 쓴다.
+    1) JSON이 `"language": "en"`처럼 언어를 밝히면 그 값을 따른다.
+    2) 밝히지 않았으면 장면에서 실제로 읽는 문장에 **한글이 하나도 없고** 영문이 있으면 영어.
+       (한글이 섞인 한국어 대본은 영문 용어가 많아도 한국어 대본으로 본다 → 한국어 목소리 유지.)
     """
-    try:
-        return sub.script_language(cfg or {}) == "en"
-    except Exception:  # noqa: BLE001 — 판별 실패로 제작을 막지 않는다
+    cfg = cfg or {}
+    declared = str(cfg.get("language") or cfg.get("lang") or "").strip().lower()
+    if declared.startswith("en") or declared in ("english", "영어"):
+        return True
+    if declared.startswith("ko") or declared in ("korean", "한국어", "국문"):
         return False
+    texts = [sub.scene_narration(sc) for sc in (cfg.get("scenes") or []) if isinstance(sc, dict)]
+    joined = " ".join(t for t in texts if t)
+    if not joined:
+        return False
+    return len(_HANGUL_RE.findall(joined)) == 0 and len(_LATIN_RE.findall(joined)) > 0
 
 
 def english_voice_defaults(cfg: dict) -> dict:

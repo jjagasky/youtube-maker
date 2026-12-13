@@ -172,6 +172,10 @@ def test_is_english_script_detection():
     assert ve.is_english_script(ENGLISH_SCRIPT) is True
     assert ve.is_english_script({"scenes": [{"narration": "Hello there, traveler."}]}) is True
     assert ve.is_english_script({"scenes": [{"narration": "안녕하세요. 오늘은 날씨가 좋네요."}]}) is False
+    # 한글이 섞였으면 영문 용어가 많아도 한국어 대본 → 한국어 목소리 유지(반대 방향 사고 방지)
+    assert ve.is_english_script({"scenes": [{"narration": "ETF S&P500 배당"}]}) is False
+    # 대본이 스스로 ko라고 밝히면 문장이 영어여도 한국어
+    assert ve.is_english_script({"language": "ko", "scenes": [{"narration": "Hello there."}]}) is False
     # 영어 제목만 섞인 한국어 대본은 한국어로 본다
     assert ve.is_english_script({"title": "AI 안경",
                                  "scenes": [{"narration": "AI 안경이 정말 편해졌습니다. 써 보니 좋더라고요."}]}) is False
