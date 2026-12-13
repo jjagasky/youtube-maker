@@ -47,10 +47,53 @@ import streamlit as st
 
 import image_matcher as im
 import jobs as jm
+import module_reload as mr
 import script_json as sj
 import subtitles as sub
 import video_engine as ve
 from api_keys import resolve_api_key, saved_secret
+
+
+# ── 0) 새 커밋 반영: 파일이 바뀐 모듈만 다시 읽는다 ─────────────────────────
+# Streamlit Cloud는 git push만으로 앱을 재시작하지 않는다. 이 스크립트(youtube_app.py)는
+# rerun마다 새 소스로 실행되지만, 그 안에서 import한 모듈은 프로세스에 남은 예전 객체를
+# 계속 쓴다. 그래서 새 함수를 추가한 커밋을 올리면
+#   AttributeError: module 'video_engine' has no attribute 'is_english_script'
+# 가 났고, 폰에서는 `Reboot app` 메뉴를 찾기 어려워 막혔다.
+# → 파일 mtime이 달라졌거나 핵심 심볼이 빠져 있을 때만, 의존성 순서대로 다시 읽는다.
+#   (매 rerun마다 무조건 다시 읽지 않으므로 속도·모듈 전역 상태가 그대로 유지된다.)
+#   `jobs`는 백그라운드 작업·상태를 들고 있어 절대 건드리지 않는다.
+RELOAD_ORDER = ("api_keys", "video_timing", "subtitles", "script_json",
+                "image_matcher", "video_engine")
+REQUIRED_SYMBOLS = {
+    "api_keys": ("resolve_api_key", "saved_secret"),
+    "video_timing": ("split_sentences",),
+    "subtitles": ("srt_download_names", "build_subtitle_bundle"),
+    "script_json": ("parse_script_json", "ScriptJSONError"),
+    "image_matcher": ("is_readable_image",),
+    "video_engine": ("is_english_script", "build_video_sync", "FORMATS",
+                     "VOICE_OPTIONS", "is_korean_voice", "voice_label"),
+}
+_MODULES = mr.reload_stale_modules(
+    {"api_keys": sys.modules.get("api_keys"),
+     "video_timing": sys.modules.get("video_timing"),
+     "subtitles": sub, "script_json": sj, "image_matcher": im, "video_engine": ve},
+    order=RELOAD_ORDER,
+    required=REQUIRED_SYMBOLS,
+)
+if _MODULES.get("image_matcher") is not None:
+    im = _MODULES["image_matcher"]
+if _MODULES.get("script_json") is not None:
+    sj = _MODULES["script_json"]
+if _MODULES.get("subtitles") is not None:
+    sub = _MODULES["subtitles"]
+if _MODULES.get("video_engine") is not None:
+    ve = _MODULES["video_engine"]
+# `from api_keys import ...`로 가져온 이름은 모듈을 다시 읽어도 자동으로 갱신되지 않으므로
+# 여기서 다시 묶어 준다(이 함수들은 youtube_app 안에서 이름으로 바로 쓰인다).
+if _MODULES.get("api_keys") is not None:
+    resolve_api_key = _MODULES["api_keys"].resolve_api_key
+    saved_secret = _MODULES["api_keys"].saved_secret
 
 st.set_page_config(page_title="유튜브 쇼츠·롱폼 자동 제작기 v6", page_icon="🎬", layout="centered")
 

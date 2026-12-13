@@ -166,6 +166,14 @@ Streamlit 웹앱 하나로 **9:16 쇼츠**와 **16:9 롱폼** 영상을 대본(J
 - 작업 폴더에 쓸 수 없으면 시스템 임시 폴더로 자동 우회하고, 공간이 모자라면 오래된 작업을 먼저 정리한 뒤 다시 시도합니다.
 - 한 장도 저장하지 못하면 "다시 시도해 주세요" 대신 **실패한 파일명과 진짜 사유**(ENOSPC 저장 공간 부족 · EACCES 권한 없음 · 이름 초과 등)를 작업 카드와 `job.json`, 서버 로그에 남깁니다. 일부만 실패하면 저장된 이미지로 영상을 만들고 경고로 알립니다.
 
+## 새 커밋이 바로 반영됩니다 (모듈 자동 리로드 · 2026-12-13)
+
+- Streamlit Cloud는 `git push`만으로 앱을 재시작하지 않습니다. `youtube_app.py`는 rerun마다 새 소스로 실행되지만, 그 안에서 `import`한 모듈(`video_engine` 등)은 프로세스 메모리에 남은 **예전 객체**를 계속 씁니다. 그래서 새 함수를 추가한 커밋을 올리면 `AttributeError: module 'video_engine' has no attribute 'is_english_script'`가 났고, 모바일에서는 `Reboot app` 메뉴를 찾기 어려워 막혔습니다.
+- `module_reload.py`가 모듈 파일의 `(mtime, 크기)`를 프로세스 수준 dict에 기록해 두고, **파일이 실제로 바뀌었거나 핵심 심볼이 빠져 있을 때만** `importlib.reload` 합니다. 매 rerun마다 무조건 다시 읽지 않으므로 속도·모듈 전역 상태는 그대로입니다.
+- 다시 읽는 순서는 의존성 순서입니다: `api_keys` → `video_timing` → `subtitles` → `script_json` → `image_matcher` → `video_engine`. `jobs`는 백그라운드 작업·스레드 상태를 들고 있어 **일부러 제외**했습니다.
+- `from api_keys import resolve_api_key, saved_secret`처럼 이름으로 가져온 값은 모듈을 다시 읽어도 갱신되지 않으므로 `youtube_app.py`가 다시 묶어 줍니다.
+- 같은 파일로 다시 읽어도 심볼이 없으면 반복 시도하지 않고, 다른 세션이 읽는 중이면 그 rerun은 건너뜁니다(다음 rerun에서 정리).
+
 ## 실행 · 배포
 
 ```bash
@@ -192,6 +200,7 @@ python3 tests/test_subtitles_and_image_groups.py  # 상단 배지·STEP 제거(�
 python3 tests/test_subtitles.py        # .srt 자막: 타임코드·한국어 배분·Gemini 번역/폴백·MP4 옆 저장·다운로드 버튼
 python3 tests/test_e2e_render.py      # 실제 ffmpeg E2E: 9:16 30초 + 16:9 4분40초(잘림 없음) + 1080p
 python3 tests/test_script_json.py     # 대본 JSON 관대한 파싱: 끝 쉼표·스마트 따옴표·코드블록·이스케이프 안 된 따옴표·줄 번호 안내
+python3 tests/test_module_reload.py   # 모듈 자동 리로드: 파일 변경 시에만·의존성 순서·심볼 누락 복구·jobs 제외·메모리 구버전 video_engine으로 앱 실행 회복
 ```
 
 세부 원리는 각 파일 상단 주석 참고: `video_timing.py`(프레임/샘플 격자 계산), `video_engine.py`(TTS·컷·렌더·합성·검증).
