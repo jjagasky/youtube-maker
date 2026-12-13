@@ -1,6 +1,14 @@
 """
 영상 제작 엔진 (Streamlit 비의존) — v7
 ================================================================
+2026-12-13 추가: '내 이미지 + 스톡 영상 혼합 (AI 연상)' 모드
+ - `mix_stock_with_images=True`(이미지 업로드 모드에서만) → Gemini가 장면 내용을 읽어 이미지를
+   배치하고 **다음 장면을 연상한 짧은 영어 스톡 검색어**를 뽑는다.
+ - 한 장면 안에서 내 이미지 컷(Ken Burns)과 연상된 스톡 영상 컷을 번갈아 배치한다
+   (`plan_hybrid_segments`: 컷 0 = 내 이미지 → 컷 1·2 = 연상 스톡 → 다음 이미지 …).
+ - 이미지·스톡 클립 모두 같은 해상도·30fps CFR·yuv420p로 렌더해 xfade/concat에서 규격이 맞고,
+   키가 없거나 검색 결과가 0건이면 업로드 이미지(없으면 카드)로 폴백해 `meta["warnings"]`에 남긴다.
+
 2026-12-12 개편 (사용자 요청 ①~③)
  ① 상단 오버레이 제거: 채널 배지(`내 유튜브 채널`)·상단 제목 띠를 **기본으로 그리지 않는다**.
     화면이 가려지거나 잘리는 문제를 원천 차단한다. 필요할 때만 `show_top_banner`로 켠다(기본 False).
@@ -171,12 +179,15 @@ _GENERIC_QUERIES = [
 _REGULAR_FONTS = [
     "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Regular.ttf",
     "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "C:/Windows/Fonts/malgun.ttf",
 ]
 _BOLD_FONTS = [
     "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Bold.ttf",
     "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Bold.otf",
     "C:/Windows/Fonts/malgunbd.ttf",
 ]
@@ -186,11 +197,12 @@ def get_font(bold: bool = False, size: int = 48):
     # 굵은 글꼴이 없는 환경에서는 일반 글꼴로 대체한다(한글이 네모로 깨지지 않게).
     candidates = (_BOLD_FONTS + _REGULAR_FONTS) if bold else _REGULAR_FONTS
     for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size)
-            except Exception:
-                continue
+        # os.path.exists로 먼저 거르지 않는다 — 일부 컨테이너에서는 폰트가 가상 경로로
+        # 마운트돼 exists가 False여도 FreeType은 열 수 있다(측정 폭이 틀어져 자막이 깨짐).
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
     return ImageFont.load_default()
 
 
@@ -426,6 +438,74 @@ def plan_image_cuts(scene_frames: int, n_cuts: int, cue_starts: list[int] | None
         bounds.append(b)
     bounds.append(total)
     return [b - a for a, b in zip(bounds, bounds[1:])]
+
+
+# ── 내 이미지 + 스톡 영상 혼합 계획 ────────────────────────────────────
+# 2026-12-13 추가: 업로드 이미지(Ken Burns)와 연상된 스톡 영상을 한 장면 안에서
+# 번갈아 배치한다. 예) 컷 0 = 내 이미지 → 컷 1·2 = 연상 스톡 → 다음 이미지가 있으면 또 배치.
+# 계획은 순수 함수라 ffmpeg 없이 단위 테스트할 수 있다.
+
+def image_slot_positions(n_cuts: int, n_images: int) -> list[int]:
+    """컷 목록 안에서 업로드 이미지를 놓을 위치 — 첫 컷부터 장면 전체에 고르게 분산."""
+    n_cuts = max(1, int(n_cuts))
+    n_images = max(0, min(int(n_images), n_cuts))
+    if n_images <= 0:
+        return []
+    if n_images == 1:
+        return [0]
+    return sorted({int(round(k * (n_cuts - 1) / (n_images - 1))) for k in range(n_images)})
+
+
+def plan_hybrid_segments(scene_frames, scene_image_counts, scene_cue_starts=None,
+                         fps: int = DEFAULT_FPS, cut_min: float = 2.2, cut_max: float = 4.5,
+                         stock_available: bool = True) -> list[dict]:
+    """장면 프레임들을 컷으로 나누고, 각 컷에 '내 이미지' 또는 '스톡 영상'을 배정한다.
+
+    scene_frames: 장면별 프레임 수, scene_image_counts: 장면별 배정된 이미지 장수,
+    scene_cue_starts: 장면별 자막(문장) 시작 프레임(컷을 말에 맞추는 힌트).
+    반환: [{"scene", "cut", "start", "frames", "kind", "image", "stock"}, ...]
+      kind = "image"(내 이미지 Ken Burns) | "stock"(연상 스톡 영상) | "card"(배경 없음)
+      start는 장면 안에서의 시작 프레임, frames는 컷 프레임 수(합 = 장면 프레임).
+    """
+    frames_list = [max(0, int(f)) for f in (scene_frames or [])]
+    counts = [max(0, int(c)) for c in (scene_image_counts or [])]
+    cues_all = list(scene_cue_starts or [])
+    out: list[dict] = []
+    for i, frames in enumerate(frames_list):
+        if frames <= 0:
+            continue
+        n_img = counts[i] if i < len(counts) else 0
+        cues = list(cues_all[i] or []) if i < len(cues_all) else []
+        dur = frames / float(fps)
+        base_cuts = len(vt.plan_cuts(cues, dur, cut_min, cut_max)) if dur > 0 else 1
+        n_cuts = max(1, base_cuts)
+        if n_img > 0 and stock_available:
+            # 이미지 사이에 최소 한 컷은 스톡 영상이 들어가도록 컷을 하나 늘린다.
+            n_cuts = max(n_cuts, n_img + 1)
+        elif n_img > 0:
+            n_cuts = max(n_cuts, n_img)
+        n_cuts = min(n_cuts, max(1, frames))
+        lens = plan_image_cuts(frames, n_cuts, cues, fps)
+        slots = image_slot_positions(len(lens), min(n_img, len(lens)))
+        slot_map = {pos: k for k, pos in enumerate(slots)}
+        stock_no = 0
+        start = 0
+        for c, length in enumerate(lens):
+            seg = {"scene": i, "cut": c, "start": start, "frames": int(length),
+                   "kind": "card", "image": None, "stock": None}
+            if c in slot_map:
+                seg["kind"] = "image"
+                seg["image"] = slot_map[c]
+            elif stock_available:
+                seg["kind"] = "stock"
+                seg["stock"] = stock_no
+                stock_no += 1
+            elif n_img > 0:
+                seg["kind"] = "image"
+                seg["image"] = c % n_img
+            out.append(seg)
+            start += int(length)
+    return out
 
 
 def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, total_scenes, save_path,
@@ -1190,7 +1270,8 @@ def format_seconds(seconds: float) -> str:
 async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
                            meta: dict | None = None, output_path: str | None = None,
                            pexels_key: str = "", image_paths: list[str] | None = None,
-                           auto_match_images: bool = True, gemini_key: str = "") -> bytes:
+                           auto_match_images: bool = True, gemini_key: str = "",
+                           mix_stock_with_images: bool = False) -> bytes:
     """영상 한 편을 만든다.
 
     output_path를 주면 완성 파일을 그 경로로 복사하고 **빈 bytes**를 돌려준다
@@ -1200,9 +1281,15 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
     image_paths를 주면 업로드 이미지 모드: 스톡 영상 API 키 없이 장면마다 이미지를
     Ken Burns 모션으로 움직이고, 장면 사이를 xfade로 이어 붙인다. 이미지 순서는
     auto_match_images + gemini_key가 있으면 Gemini 비전으로, 없으면 올린 순서로 배치한다.
+
+    mix_stock_with_images=True(내 이미지 + 스톡 혼합): Gemini가 장면 내용을 읽어 이미지를
+    배치하고 **다음 장면을 연상한 영어 스톡 검색어**를 뽑으면, 한 장면 안에서 내 이미지 컷과
+    연상된 스톡 영상 컷을 번갈아 섞는다. 키·검색 결과가 없으면 이미지/카드로 폴백하고
+    그 사실을 meta["warnings"]에 남긴다(제작은 절대 멈추지 않는다).
     """
     images = [str(p) for p in (image_paths or []) if p and os.path.exists(str(p))]
     use_images = bool(images)
+    use_hybrid = use_images and bool(mix_stock_with_images)
     warnings: list[str] = []
     overrides = overrides or {}
     fmt = resolve_format(cfg, overrides)
@@ -1335,19 +1422,37 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
 
         if use_images:
             # 2-1) 이미지 ↔ 장면 매칭 (Gemini 비전 / 실패하면 올린 순서). 이미지가 남으면 모두 쓴다.
-            _progress(progress, 0.46, "이미지 순서를 장면 흐름에 맞추는 중...")
-            match = im.match_images_to_scenes(
-                im.scene_descriptions(scenes),
-                images,
-                api_key=gemini_key if auto_match_images else "",
-                log=lambda msg: _progress(progress, 0.47, msg),
-            )
+            #      혼합 모드는 같은 호출에서 '다음 장면을 연상한 영어 스톡 검색어'까지 받는다.
+            _progress(progress, 0.46,
+                      "장면 흐름을 읽어 이미지·스톡 영상을 계획하는 중..." if use_hybrid
+                      else "이미지 순서를 장면 흐름에 맞추는 중...")
+            if use_hybrid:
+                match = im.suggest_hybrid_plan(
+                    scenes, images,
+                    gemini_key=gemini_key if auto_match_images else "",
+                    log=lambda msg: _progress(progress, 0.47, msg),
+                )
+            else:
+                match = im.match_images_to_scenes(
+                    im.scene_descriptions(scenes),
+                    images,
+                    api_key=gemini_key if auto_match_images else "",
+                    log=lambda msg: _progress(progress, 0.47, msg),
+                )
             groups = [list(g) for g in (match.get("groups") or [])]
-            if len(groups) != total or any(not g for g in groups):
+            # 혼합 모드는 '이미지가 없는 장면'이 정상이다(그 장면은 스톡 영상으로 채운다).
+            groups_ok = ((len(groups) == total and any(groups)) if use_hybrid
+                         else (len(groups) == total and all(groups)))
+            if not groups_ok:
                 # 방어: 어떤 이유로든 장면 수와 맞지 않으면 올린 이미지를 고르게 나눠 다 쓴다.
                 groups = [[images[i] for i in g] for g in im.fallback_groups(total, len(images))]
                 match["source"] = "fallback"
                 match["message"] = "이미지 순서를 장면 수에 맞추지 못해 올린 순서대로 배치했습니다."
+            scene_queries: list[list[str]] = []
+            if use_hybrid:
+                scene_queries = [list(q) for q in (match.get("queries") or [])]
+                if len(scene_queries) != total:
+                    scene_queries = im.fallback_hybrid_queries(scenes, total)
 
             # 렌더 전에 EXIF 회전 교정·축소(폰 사진이 누워 나오지 않게, 큰 이미지 메모리 절약)
             normalized: dict[str, str] = {}
@@ -1358,10 +1463,13 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
             images_used = len({p for g in scene_images for p in g})
 
             if not auto_match_images:
-                match["message"] = ("이미지 순서 자동 맞춤을 껐습니다. 올린 순서대로 배치했습니다."
-                                    if match.get("source") in ("fallback", "none") else match.get("message", ""))
+                match["message"] = (
+                    ("AI 연상을 껐습니다. 올린 순서와 대본 키워드로 진행했습니다." if use_hybrid
+                     else "이미지 순서 자동 맞춤을 껐습니다. 올린 순서대로 배치했습니다.")
+                    if match.get("source") in ("fallback", "none") else match.get("message", ""))
             if match.get("source") == "fallback" and match.get("error") not in (None, "no_input"):
-                warnings.append(f"이미지 순서 자동 맞춤 실패: {match.get('error')}")
+                warnings.append(("AI 연상 실패: " if use_hybrid else "이미지 순서 자동 맞춤 실패: ")
+                                + str(match.get("error")))
             image_info = {
                 "image_mode": True,
                 "image_count": len(images),
@@ -1373,48 +1481,170 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
             if images_used < len(images):
                 warnings.append(f"이미지 {len(images)}장 중 {images_used}장만 영상에 배치되었습니다.")
 
-            # 2-2) 장면을 이미지 장수만큼 컷으로 나누고(자막 문장 경계에 맞춤) 모든 이미지를 쓴다
-            image_cuts: list[tuple] = []      # (장면 번호, 시작 프레임, 이 컷 프레임 수, 컷 번호)
-            for idx in range(total):
-                cue_starts = [b["start"] for b in subtitle_blocks[idx]]
-                lens = plan_image_cuts(scene_frames[idx], len(scene_images[idx]), cue_starts, fps)
-                start = 0
-                for k, length in enumerate(lens):
-                    image_cuts.append((idx, start, length, k))
-                    start += length
-                if start != scene_frames[idx] and image_cuts:
-                    # 안전: 합이 어긋나면 마지막 컷 길이를 보정해 총 길이를 맞춘다.
-                    s0, _, _, k = image_cuts[-1]
-                    image_cuts[-1] = (idx, s0, max(1, scene_frames[idx] - s0), k)
-
-            cut_frames = [c[2] for c in image_cuts]
-            overlap = int(round(XFADE_SECONDS * fps))
-            shortest = min(cut_frames) if cut_frames else 0
-            if shortest <= overlap + 2:
-                overlap = max(1, min(overlap, max(1, (shortest - 1) // 2)))
-            use_xfade = vt.can_xfade(cut_frames, overlap)
-            clip_frames = vt.plan_xfade(cut_frames, overlap)[0] if use_xfade else list(cut_frames)
-
-            def render_image_clips(frames_list, tag, note=""):
-                paths: list[str] = []
-                for j, (idx, start, content, k) in enumerate(image_cuts):
-                    imgs = scene_images[idx]
-                    layers = clip_overlays(idx, start, content, frames_list[j])
-                    seg_path = os.path.join(tmpdir, f"img_{tag}_{j}.mp4")
-                    motion = IMAGE_MOTIONS[j % len(IMAGE_MOTIONS)]
-                    render_image_segment(
-                        imgs[k % len(imgs)], layers, frames_list[j], W, H, fps, seg_path,
-                        motion=motion, crf=opts["crf"], preset=opts["preset"],
+            if use_hybrid:
+                # 2-2h) 혼합: 장면마다 '내 이미지 컷'과 '연상 스톡 컷'을 번갈아 배치한다.
+                stock_available = bool(str(pixabay_key or "").strip() or str(pexels_key or "").strip())
+                hybrid_segments = plan_hybrid_segments(
+                    scene_frames,
+                    [len(g) for g in scene_images],
+                    [[b["start"] for b in subtitle_blocks[i]] for i in range(total)],
+                    fps=fps, cut_min=opts["cut_min"], cut_max=opts["cut_max"],
+                    stock_available=stock_available,
+                )
+                if not stock_available:
+                    warnings.append(
+                        "스톡 영상 API 키가 없어 내 이미지로만 만들었습니다. "
+                        "Pixabay·Pexels 키를 넣으면 이미지 사이사이에 연상된 스톡 영상이 들어갑니다."
                     )
-                    paths.append(seg_path)
-                    _progress(
-                        progress,
-                        0.50 + (0.96 - 0.50) * len(paths) / max(len(image_cuts), 1),
-                        f"장면 {idx + 1}/{total} 컷 {k + 1}/{len(imgs)} · {motion} 렌더링...{note}",
-                    )
-                return paths
 
-            segment_paths = render_image_clips(clip_frames, "seg")
+                # 스톡 클립 확보 — 장면별로 필요한 컷 수만큼, 그 장면의 연상 검색어로.
+                used_ids: set = set()
+                pool: list[dict] = []
+                scene_clips: dict[int, list[dict]] = {}
+                if stock_available:
+                    for idx in range(total):
+                        need = sum(1 for s in hybrid_segments
+                                   if s["scene"] == idx and s["kind"] == "stock")
+                        if need <= 0:
+                            continue
+                        longest = max(s["frames"] for s in hybrid_segments
+                                      if s["scene"] == idx and s["kind"] == "stock") / float(fps)
+                        queries = [q for q in (scene_queries[idx] if idx < len(scene_queries) else []) if q]
+                        queries += [k for k in im.scene_keywords(scenes[idx]) if k not in queries]
+                        _progress(progress, 0.47 + 0.10 * idx / total,
+                                  f"장면 {idx + 1}/{total} 연상 스톡 영상 {need}컷 검색 중...")
+                        clips = collect_scene_clips(
+                            pixabay_key, queries, need, longest, used_ids, tmpdir, f"hy{idx}",
+                            pool=pool, pexels_key=pexels_key, orientation=orientation,
+                        )
+                        pool.extend(c for c in clips if c["path"] not in {p["path"] for p in pool})
+                        scene_clips[idx] = clips
+
+                # 검색 결과가 없는 컷은 업로드 이미지(없으면 카드)로 안전하게 대체한다.
+                missing_stock: set[int] = set()
+                for seg in hybrid_segments:
+                    if seg["kind"] != "stock":
+                        continue
+                    clips = scene_clips.get(seg["scene"]) or []
+                    if clips:
+                        seg["clip"] = clips[seg["stock"] % len(clips)]
+                        continue
+                    n_img = len(scene_images[seg["scene"]])
+                    seg["kind"] = "image" if n_img else "card"
+                    seg["image"] = (seg["stock"] % n_img) if n_img else None
+                    missing_stock.add(seg["scene"])
+                stock_segments = sum(1 for s in hybrid_segments if s["kind"] == "stock")
+                if stock_available and missing_stock:
+                    if stock_segments == 0:
+                        warnings.append(
+                            "연상 검색어로 스톡 영상을 찾지 못해 업로드 이미지로만 만들었습니다."
+                        )
+                    else:
+                        warnings.append(
+                            "일부 장면은 스톡 영상 검색 결과가 없어 이미지·카드로 대체했습니다: "
+                            + ", ".join(f"{i + 1}장면" for i in sorted(missing_stock))
+                        )
+
+                cut_frames = [s["frames"] for s in hybrid_segments]
+                overlap = int(round(XFADE_SECONDS * fps))
+                shortest = min(cut_frames) if cut_frames else 0
+                if shortest <= overlap + 2:
+                    overlap = max(1, min(overlap, max(1, (shortest - 1) // 2)))
+                use_xfade = vt.can_xfade(cut_frames, overlap)
+                clip_frames = vt.plan_xfade(cut_frames, overlap)[0] if use_xfade else list(cut_frames)
+
+                def render_hybrid_clips(frames_list, tag, note=""):
+                    paths: list[str] = []
+                    for j, seg in enumerate(hybrid_segments):
+                        idx = seg["scene"]
+                        layers = clip_overlays(idx, seg["start"], seg["frames"], frames_list[j])
+                        seg_path = os.path.join(tmpdir, f"hyb_{tag}_{j}.mp4")
+                        kind = seg["kind"]
+                        if kind == "image":
+                            imgs = scene_images[idx]
+                            motion = IMAGE_MOTIONS[j % len(IMAGE_MOTIONS)]
+                            render_image_segment(
+                                imgs[seg["image"] % len(imgs)], layers, frames_list[j], W, H, fps,
+                                seg_path, motion=motion, crf=opts["crf"], preset=opts["preset"],
+                            )
+                            what = f"{motion} · 내 이미지"
+                        elif kind == "stock":
+                            clip = seg["clip"]
+                            render_segment(
+                                clip["path"], clip["duration"], layers, frames_list[j], W, H, fps,
+                                seg_path, crf=opts["crf"], preset=opts["preset"],
+                            )
+                            what = "연상 스톡 영상"
+                        else:
+                            render_segment(
+                                None, 0.0, layers, frames_list[j], W, H, fps, seg_path,
+                                crf=opts["crf"], preset=opts["preset"], base_image=get_card_png(),
+                            )
+                            what = "카드 배경"
+                        paths.append(seg_path)
+                        _progress(
+                            progress,
+                            0.50 + (0.96 - 0.50) * len(paths) / max(len(hybrid_segments), 1),
+                            f"장면 {idx + 1}/{total} 컷 {seg['cut'] + 1} · {what} 렌더링...{note}",
+                        )
+                    return paths
+
+                rerender_clips = render_hybrid_clips
+                segment_paths = render_hybrid_clips(clip_frames, "seg")
+                image_info.update({
+                    "hybrid_mode": True,
+                    "hybrid_stock_clips": stock_segments,
+                    "hybrid_stock_scenes": len({s["scene"] for s in hybrid_segments
+                                                if s["kind"] == "stock"}),
+                    "hybrid_images_shown": sum(1 for s in hybrid_segments if s["kind"] == "image"),
+                    "hybrid_queries": scene_queries,
+                    "hybrid_scene_cuts": [sum(1 for s in hybrid_segments if s["scene"] == i)
+                                          for i in range(total)],
+                })
+            else:
+                # 2-2) 장면을 이미지 장수만큼 컷으로 나누고(자막 문장 경계에 맞춤) 모든 이미지를 쓴다
+                image_cuts: list[tuple] = []      # (장면 번호, 시작 프레임, 이 컷 프레임 수, 컷 번호)
+                for idx in range(total):
+                    cue_starts = [b["start"] for b in subtitle_blocks[idx]]
+                    lens = plan_image_cuts(scene_frames[idx], len(scene_images[idx]), cue_starts, fps)
+                    start = 0
+                    for k, length in enumerate(lens):
+                        image_cuts.append((idx, start, length, k))
+                        start += length
+                    if start != scene_frames[idx] and image_cuts:
+                        # 안전: 합이 어긋나면 마지막 컷 길이를 보정해 총 길이를 맞춘다.
+                        s0, _, _, k = image_cuts[-1]
+                        image_cuts[-1] = (idx, s0, max(1, scene_frames[idx] - s0), k)
+
+                cut_frames = [c[2] for c in image_cuts]
+                overlap = int(round(XFADE_SECONDS * fps))
+                shortest = min(cut_frames) if cut_frames else 0
+                if shortest <= overlap + 2:
+                    overlap = max(1, min(overlap, max(1, (shortest - 1) // 2)))
+                use_xfade = vt.can_xfade(cut_frames, overlap)
+                clip_frames = vt.plan_xfade(cut_frames, overlap)[0] if use_xfade else list(cut_frames)
+
+                def render_image_clips(frames_list, tag, note=""):
+                    paths: list[str] = []
+                    for j, (idx, start, content, k) in enumerate(image_cuts):
+                        imgs = scene_images[idx]
+                        layers = clip_overlays(idx, start, content, frames_list[j])
+                        seg_path = os.path.join(tmpdir, f"img_{tag}_{j}.mp4")
+                        motion = IMAGE_MOTIONS[j % len(IMAGE_MOTIONS)]
+                        render_image_segment(
+                            imgs[k % len(imgs)], layers, frames_list[j], W, H, fps, seg_path,
+                            motion=motion, crf=opts["crf"], preset=opts["preset"],
+                        )
+                        paths.append(seg_path)
+                        _progress(
+                            progress,
+                            0.50 + (0.96 - 0.50) * len(paths) / max(len(image_cuts), 1),
+                            f"장면 {idx + 1}/{total} 컷 {k + 1}/{len(imgs)} · {motion} 렌더링...{note}",
+                        )
+                    return paths
+
+                rerender_clips = render_image_clips
+                segment_paths = render_image_clips(clip_frames, "seg")
         else:
             # 2-3) 스톡 영상 모드: 씬별 컷 분할 + 클립 확보
             used_ids: set = set()
@@ -1471,7 +1701,8 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
         if use_images:
             image_info["transitions"] = (len(segment_paths) - 1) if use_xfade else 0
             image_info["transition"] = XFADE_TRANSITION if use_xfade else None
-            image_info["scene_cuts"] = [len(g) for g in scene_images]
+            if not image_info.get("hybrid_mode"):
+                image_info["scene_cuts"] = [len(g) for g in scene_images]
 
         # ── 4) 합성: 30fps CFR로 한 번 더 정규화 + 음성 한 번만 먹싱 ──
         final_out = os.path.join(tmpdir, "final.mp4")
@@ -1486,7 +1717,7 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 warnings.append(f"컷 전환을 부드럽게 잇지 못해 컷으로 이어 붙였습니다. ({exc})")
                 _progress(progress, 0.94, "전환 대신 컷으로 다시 렌더링하는 중...")
                 clip_frames = list(cut_frames)
-                segment_paths = render_image_clips(clip_frames, "cut", note=" (컷 전환)")
+                segment_paths = rerender_clips(clip_frames, "cut", note=" (컷 전환)")
                 use_xfade = False
                 image_info["transitions"] = 0
                 image_info["transition"] = None
@@ -1567,10 +1798,12 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
 def build_video_sync(cfg: dict, pixabay_key: str = "", progress=None, overrides: dict | None = None,
                      meta: dict | None = None, output_path: str | None = None,
                      pexels_key: str = "", image_paths: list[str] | None = None,
-                     auto_match_images: bool = True, gemini_key: str = "") -> bytes:
+                     auto_match_images: bool = True, gemini_key: str = "",
+                     mix_stock_with_images: bool = False) -> bytes:
     """build_video_bytes의 동기 버전(스레드에서 그대로 호출 가능)."""
     return asyncio.run(
         build_video_bytes(cfg, pixabay_key, progress=progress, overrides=overrides, meta=meta,
                           output_path=output_path, pexels_key=pexels_key, image_paths=image_paths,
-                          auto_match_images=auto_match_images, gemini_key=gemini_key)
+                          auto_match_images=auto_match_images, gemini_key=gemini_key,
+                          mix_stock_with_images=mix_stock_with_images)
     )

@@ -509,6 +509,451 @@ def _call_gemini(scene_texts, images: list[str], api_key: str, timeout: float, p
 
 # ── 공개 API ────────────────────────────────────────────────────────────
 
+# ═══════════════════════════════════════════════════════════════════════
+# 2026-12-13 추가: '내 이미지 + 스톡 영상 혼합'(AI 연상) 계획
+# ---------------------------------------------------------------------
+# 올린 이미지를 대본 장면에 배치하는 것과 동시에, 각 장면에 어울리면서
+# **다음 장면으로 넘어가는 흐름을 연상한 짧은 영어 스톡 검색어**를 받는다.
+#   {"images": [[0], [], [1, 2], []],        # 장면마다 쓸 이미지 번호(없으면 [])
+#    "queries": [["door open", ...], ...]}   # 장면마다 영어 검색어 2~4개
+# 키가 없거나 API·파싱이 실패하면 대본 keywords + 올린 이미지 균등 분배로 폴백하고
+# 절대 예외를 던지지 않는다.
+# ═══════════════════════════════════════════════════════════════════════
+
+HYBRID_QUERIES_MIN = 2      # 장면마다 최소 검색어 수
+HYBRID_QUERIES_MAX = 4      # 장면마다 최대 검색어 수
+HYBRID_QUERY_WORDS = 3      # 검색어 하나의 최대 단어 수
+HYBRID_GENERIC_QUERIES = ("nature landscape", "city street night",
+                          "slow motion light", "abstract background")
+
+_HYBRID_IMAGE_KEYS = ("images", "image_ids", "image_indices", "mapping", "assignments",
+                      "scene_images", "image_assignment")
+_HYBRID_QUERY_KEYS = ("queries", "stock_queries", "search_queries", "search_terms",
+                      "keywords", "stock_keywords")
+_NON_ENGLISH_RE = re.compile(r"[^A-Za-z0-9 \-']+")
+
+
+def scene_keywords(scene) -> list[str]:
+    """장면에서 꺼낸 검색어 후보(keywords 배열 + keyword 문장을 쉼표·공백으로 쪼갠 것)."""
+    if not isinstance(scene, dict):
+        return []
+    raw = scene.get("keywords")
+    if isinstance(raw, str):
+        raw = [raw]
+    out = [str(k).strip() for k in (raw or []) if str(k).strip()]
+    keyword = str(scene.get("keyword") or "").strip()
+    if keyword:
+        out.append(keyword)
+        for part in re.split(r"[,\s]+", keyword):
+            part = part.strip()
+            if len(part) > 1 and part not in out:
+                out.append(part)
+    return out
+
+
+def clean_query(value) -> str:
+    """검색어 하나를 다듬는다 — 영문·숫자만 남기고 1~3단어로 줄인다(빈 값이면 "")."""
+    text = str(value or "").strip().strip('"\'`.,;')
+    text = _NON_ENGLISH_RE.sub(" ", text)
+    words = [w for w in text.split() if w]
+    return " ".join(words[:HYBRID_QUERY_WORDS])[:40]
+
+
+def _as_descriptions(scenes) -> list[str]:
+    """장면 dict 또는 이미 만든 설명 문자열 → 장면 설명 목록."""
+    out: list[str] = []
+    for i, sc in enumerate(scenes or []):
+        out.append(scene_description(sc, i) if isinstance(sc, dict) else str(sc or ""))
+    return out
+
+
+def fallback_hybrid_queries(scenes, scene_count: int) -> list[list[str]]:
+    """키·AI가 없을 때 장면별 검색어 — 대본 keywords(영문) + 일반 검색어."""
+    scene_count = max(0, int(scene_count))
+    scenes = list(scenes or [])
+    out: list[list[str]] = []
+    for i in range(scene_count):
+        cands: list[str] = []
+        if i < len(scenes):
+            for k in scene_keywords(scenes[i]):
+                q = clean_query(k)
+                if q and q not in cands:
+                    cands.append(q)
+        offset = i % len(HYBRID_GENERIC_QUERIES)
+        rotated = list(HYBRID_GENERIC_QUERIES[offset:]) + list(HYBRID_GENERIC_QUERIES[:offset])
+        for g in rotated:
+            if len(cands) >= HYBRID_QUERIES_MIN:
+                break
+            if g not in cands:
+                cands.append(g)
+        out.append(cands[:HYBRID_QUERIES_MAX])
+    return out
+
+
+def fallback_hybrid_groups(scene_count: int, image_count: int) -> list[list[int]]:
+    """키·AI가 없을 때 이미지 배치 — 이미지가 모자라면 핵심 장면에만 고르게 둔다."""
+    scene_count = max(0, int(scene_count))
+    image_count = max(0, int(image_count))
+    if scene_count <= 0:
+        return []
+    if image_count <= 0:
+        return [[] for _ in range(scene_count)]
+    if image_count >= scene_count:
+        return fallback_groups(scene_count, image_count)   # 모든 이미지를 버리지 않는다
+    groups: list[list[int]] = [[] for _ in range(scene_count)]
+    if image_count == 1:
+        groups[0] = [0]
+        return groups
+    used: list[int] = []
+    span = scene_count - 1
+    for k in range(image_count):
+        pos = int(round(k * span / (image_count - 1)))
+        pos = min(scene_count - 1, max(0, pos))
+        while pos in used and pos < scene_count - 1:
+            pos += 1
+        while pos in used and pos > 0:
+            pos -= 1
+        used.append(pos)
+        groups[pos] = [k]
+    return groups
+
+
+def normalize_hybrid_groups(raw, scene_count: int, image_count: int) -> tuple[list[list[int]] | None, bool]:
+    """모델 응답의 images 값 → 장면별 이미지 번호 목록. 중복·범위를 고치고 모두 쓰게 채운다."""
+    if scene_count <= 0 or image_count <= 0 or not isinstance(raw, list) or not raw:
+        return None, False
+    repaired = False
+
+    def _ints(item) -> list[int]:
+        out: list[int] = []
+        for v in (item if isinstance(item, (list, tuple)) else [item]):
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, int):
+                out.append(v)
+            elif isinstance(v, float) and float(v).is_integer():
+                out.append(int(v))
+            elif isinstance(v, str) and v.strip().lstrip("+-").isdigit():
+                out.append(int(v.strip()))
+        return out
+
+    if all(not isinstance(x, (list, tuple)) for x in raw):
+        # 장면마다 '이미지 하나 또는 null'로 답한 경우
+        groups = []
+        for item in raw[:scene_count]:
+            if item is None or (isinstance(item, str) and item.strip().lower() in ("", "null", "none", "-")):
+                groups.append([])
+            else:
+                groups.append(_ints(item))
+                if not groups[-1] and item not in (None, ""):
+                    repaired = True
+    else:
+        groups = []
+        for item in raw[:scene_count]:
+            if isinstance(item, (list, tuple)):
+                groups.append(_ints(item))
+            elif item is None:
+                groups.append([])
+            else:
+                groups.append(_ints(item))
+                repaired = True
+
+    if len(groups) < scene_count:
+        groups.extend([] for _ in range(scene_count - len(groups)))
+        repaired = True
+    elif len(groups) > scene_count:
+        groups = groups[:scene_count]
+        repaired = True
+
+    seen: set = set()
+    for g in groups:
+        clean: list[int] = []
+        for v in g:
+            if not (0 <= int(v) < image_count) or int(v) in seen:
+                repaired = True
+                continue
+            seen.add(int(v))
+            clean.append(int(v))
+        g[:] = clean
+
+    # 한 번도 쓰이지 않은 이미지는 이미지가 가장 적은 장면부터 채워 **하나도 버리지 않는다**
+    for v in [i for i in range(image_count) if i not in seen]:
+        target = min(range(len(groups)), key=lambda gi: (len(groups[gi]), gi))
+        groups[target].append(int(v))
+        repaired = True
+    return groups, repaired
+
+
+def normalize_hybrid_queries(raw, scene_count: int) -> tuple[list[list[str]] | None, bool]:
+    """모델 응답의 queries 값 → 장면별 영어 검색어 목록(2~4개)."""
+    if scene_count <= 0 or not isinstance(raw, list) or not raw:
+        return None, False
+    repaired = False
+    out: list[list[str]] = []
+    for item in raw[:scene_count]:
+        if isinstance(item, (list, tuple)):
+            values = list(item)
+        elif item is None:
+            values = []
+        else:
+            values = [item]
+            repaired = True
+        qs: list[str] = []
+        for q in values:
+            c = clean_query(q)
+            if c and c not in qs:
+                qs.append(c)
+        if len(qs) > HYBRID_QUERIES_MAX:
+            qs = qs[:HYBRID_QUERIES_MAX]
+            repaired = True
+        out.append(qs)
+    if len(out) < scene_count:
+        out.extend([] for _ in range(scene_count - len(out)))
+        repaired = True
+    elif len(out) > scene_count:
+        out = out[:scene_count]
+        repaired = True
+
+    for i, qs in enumerate(out):
+        if len(qs) >= HYBRID_QUERIES_MIN:
+            continue
+        offset = i % len(HYBRID_GENERIC_QUERIES)
+        rotated = list(HYBRID_GENERIC_QUERIES[offset:]) + list(HYBRID_GENERIC_QUERIES[:offset])
+        for g in rotated:
+            if len(qs) >= HYBRID_QUERIES_MIN:
+                break
+            if g not in qs:
+                qs.append(g)
+    return out, repaired
+
+
+def build_hybrid_prompt(scene_texts, image_count: int) -> str:
+    """장면 목록 + 이미지 장수를 주고 {images, queries} JSON 객체를 요청하는 프롬프트."""
+    scene_lines = "\n".join(f"- {t}" for t in scene_texts)
+    example = ('{"images": [[0], [], [1, 2], []], "queries": '
+               '[["door open", "hallway shadow"], ["brain network", "neuron light"], '
+               '["desk work", "office window"], ["sunlight window", "thinking person"]]}')
+    return (
+        "당신은 유튜브 영상 편집자입니다. 아래 장면(대본)들과 사용자가 올린 이미지가 주어집니다.\n"
+        "영상은 '내 이미지(천천히 줌·패닝)'와 '무료 스톡 영상'을 번갈아 섞어 만듭니다.\n"
+        "다음 두 가지를 한 번에 정해 **JSON 객체 하나만** 출력하세요. 설명·코드블록·다른 글자는 쓰지 마세요.\n"
+        "{\"images\": [[장면1에 쓸 이미지 번호...], ...], \"queries\": [[장면1 영어 검색어...], ...]}\n"
+        "규칙:\n"
+        f"- images는 장면 수({len(scene_texts)})와 같은 길이의 배열의 배열입니다(장면마다 이미지 번호 목록).\n"
+        f"- 이미지 번호는 0부터 {image_count - 1}까지이며, **올린 이미지를 하나도 버리지 말고** 모든 번호를 한 번씩만 쓰세요.\n"
+        "- 이미지가 장면보다 적으면 대본에서 가장 중요한 장면에만 배치하고 나머지 장면은 []로 비워 두세요.\n"
+        "- 이미지가 장면보다 많으면 한 장면에 여러 장을 보여 줄 순서대로 넣으세요.\n"
+        "- queries도 장면 수와 같은 길이입니다. 각 장면에 어울리는 **영어** 스톡 검색어를 2~4개 넣으세요.\n"
+        "- 검색어는 1~2단어 위주로 짧게(최대 3단어) 쓰고, 그 장면의 화면 내용과 **다음 장면으로 넘어가는 흐름**을 연상한 것으로 고르세요.\n"
+        "- 추상어(concept, idea, life)보다 화면에 실제로 보이는 사물·행동·장소를 쓰고, 장면마다 같은 검색어를 반복하지 마세요.\n"
+        "- 이미지가 있는 장면도 그 이미지에서 이어질 다음 화면을 연상한 검색어를 넣으세요.\n"
+        f"- 예시(장면 4개·이미지 3장): {example}\n\n"
+        f"[장면 {len(scene_texts)}개]\n{scene_lines}\n\n"
+        f"[이미지 {image_count}장] 아래에 순서대로 첨부합니다."
+    )
+
+
+def _top_objects(text: str) -> list[str]:
+    """문자열에서 균형이 맞는 최상위 JSON 객체들을 순서대로 줍는다."""
+    out: list[str] = []
+    depth = 0
+    start = -1
+    in_str = False
+    escape = False
+    for i, ch in enumerate(text or ""):
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                out.append(text[start:i + 1])
+                start = -1
+    return out
+
+
+def parse_hybrid(text: str, scene_count: int, image_count: int) -> tuple[dict | None, bool]:
+    """모델 응답 → ({"groups", "queries"}, 보정 여부). 해석 실패면 (None, False)."""
+    if not text or scene_count <= 0:
+        return None, False
+    cleaned = re.sub(r"```[a-zA-Z]*", "", str(text)).replace("```", "").strip()
+
+    for chunk in _top_objects(cleaned):
+        try:
+            data = json.loads(chunk)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw_images = next((data[k] for k in _HYBRID_IMAGE_KEYS if k in data), None)
+        raw_queries = next((data[k] for k in _HYBRID_QUERY_KEYS if k in data), None)
+        groups = queries = None
+        repaired = False
+        if raw_images is not None and image_count > 0:
+            groups, rep = normalize_hybrid_groups(raw_images, scene_count, image_count)
+            repaired = repaired or rep
+        if raw_queries is not None:
+            queries, rep = normalize_hybrid_queries(raw_queries, scene_count)
+            repaired = repaired or rep
+        if groups is not None or queries is not None:
+            return {"groups": groups, "queries": queries}, repaired
+
+    # 객체가 아니라 배열 두 개([[이미지..], [검색어..]])로 답한 경우도 살린다.
+    arrays = _top_arrays(cleaned)
+    if len(arrays) >= 2:
+        try:
+            first = json.loads(arrays[0])
+            second = json.loads(arrays[1])
+        except (ValueError, TypeError):
+            return None, False
+        groups, rep_g = normalize_hybrid_groups(first, scene_count, image_count)
+        queries, rep_q = normalize_hybrid_queries(second, scene_count)
+        if groups is not None or queries is not None:
+            return {"groups": groups, "queries": queries}, bool(rep_g or rep_q)
+    return None, False
+
+
+def merge_hybrid_queries(primary, fallback) -> list[list[str]]:
+    """AI 검색어를 살리면서 비는 자리는 대본 keywords·일반 검색어로 채운다."""
+    out: list[list[str]] = []
+    for i, qs in enumerate(primary or []):
+        clean: list[str] = []
+        for q in qs or []:
+            c = clean_query(q)
+            if c and c not in clean:
+                clean.append(c)
+        for q in (fallback[i] if i < len(fallback or []) else []):
+            if len(clean) >= HYBRID_QUERIES_MIN:
+                break
+            if q not in clean:
+                clean.append(q)
+        out.append(clean[:HYBRID_QUERIES_MAX])
+    return out
+
+
+def suggest_hybrid_plan(scenes, image_paths, gemini_key: str = "", model: str | None = None,
+                        timeout: float = DEFAULT_TIMEOUT, log=None, post=None) -> dict:
+    """'내 이미지 + 스톡 영상' 계획 — 장면별 이미지 배치 + 연상 영어 검색어.
+
+    scenes: 장면 dict 목록(대본의 scenes) 또는 이미 만든 설명 문자열 목록.
+    반환:
+      {
+        "groups": [[장면별 이미지 경로...], ...], "group_mapping": [[번호...], ...],
+        "mapping": [장면별 대표 이미지 번호|None], "assignments": [장면별 경로|None],
+        "images": [...], "queries": [[장면별 영어 검색어...], ...],
+        "source": "ai"|"ai_repaired"|"fallback"|"none", "message", "error", "model",
+      }
+    키가 없거나 API·파싱이 실패해도 **예외를 던지지 않고** 폴백 계획을 돌려준다.
+    """
+    images = [str(p) for p in (image_paths or []) if p]
+    scene_list = list(scenes or [])
+    texts = _as_descriptions(scene_list)
+    scene_count = len(texts)
+    result = {
+        "groups": [],
+        "group_mapping": [],
+        "mapping": [],
+        "assignments": [],
+        "images": images,
+        "queries": [],
+        "source": "none",
+        "message": "",
+        "error": None,
+        "model": None,
+    }
+    if scene_count == 0:
+        result["message"] = "장면이 없어 혼합 계획을 만들 수 없습니다."
+        result["error"] = "no_input"
+        return result
+    if not images:
+        result["queries"] = fallback_hybrid_queries(scene_list, scene_count)
+        result["message"] = "올린 이미지가 없어 대본 키워드로 스톡 검색어만 준비했습니다."
+        result["error"] = "no_images"
+        return result
+
+    if len(images) > MAX_IMAGES:
+        images = images[:MAX_IMAGES]
+        result["images"] = images
+    image_count = len(images)
+    key = str(gemini_key or "").strip()
+
+    def _apply(groups, queries, source, message, error=None, used_model=None) -> dict:
+        result.update(
+            groups=[[images[i] for i in g] for g in groups],
+            group_mapping=[list(g) for g in groups],
+            mapping=[(g[0] if g else None) for g in groups],
+            assignments=[(images[g[0]] if g else None) for g in groups],
+            queries=[list(q) for q in queries],
+            source=source,
+            message=message,
+            error=error,
+            model=used_model,
+        )
+        return result
+
+    def _fallback(message: str, error: str | None = None) -> dict:
+        return _apply(fallback_hybrid_groups(scene_count, image_count),
+                      fallback_hybrid_queries(scene_list, scene_count),
+                      "fallback", message, error)
+
+    if not key:
+        return _fallback("Gemini 키가 없어 올린 순서와 대본 키워드로 계획했습니다. "
+                         "키를 넣으면 장면 내용을 보고 스톡 검색어를 연상합니다.")
+
+    if log:
+        try:
+            log(f"장면 {scene_count}개 흐름을 Gemini로 읽어 이미지 배치와 스톡 검색어를 정하는 중...")
+        except Exception:
+            pass
+
+    try:
+        text, used_model = _call_gemini(
+            texts, images, key, timeout, post=post,
+            models=(model,) if model else None,
+            prompt=build_hybrid_prompt(texts, image_count),
+        )
+    except ImageMatchError as exc:
+        return _fallback(f"AI 연상에 실패해 대본 키워드로 진행했습니다 ({exc}).", str(exc))
+    except Exception as exc:  # noqa: BLE001 — 어떤 오류든 영상 제작은 계속돼야 한다
+        return _fallback("AI 연상에 실패해 대본 키워드로 진행했습니다 "
+                         f"({type(exc).__name__}).", str(exc))
+
+    parsed, repaired = parse_hybrid(text, scene_count, image_count)
+    if parsed is None:
+        return _fallback("AI 응답을 해석하지 못해 올린 순서와 대본 키워드로 진행했습니다.",
+                         "parse_failed")
+
+    groups = parsed.get("groups")
+    if groups is None:
+        groups = fallback_hybrid_groups(scene_count, image_count)
+        repaired = True
+    queries = merge_hybrid_queries(parsed.get("queries") or [],
+                                   fallback_hybrid_queries(scene_list, scene_count))
+    used_queries = sum(len(q) for q in queries)
+    empty_scenes = sum(1 for g in groups if not g)
+    extra = (f" 이미지가 없는 {empty_scenes}개 장면은 연상한 스톡 영상으로 채웁니다."
+             if empty_scenes else "")
+    return _apply(
+        groups, queries,
+        "ai_repaired" if repaired else "ai",
+        f"Gemini({used_model})가 이미지 {image_count}장을 장면 {scene_count}개에 배치하고 "
+        f"스톡 검색어 {used_queries}개를 연상했습니다." + extra
+        + (" 일부 값은 자동으로 보정했습니다." if repaired else ""),
+        used_model=used_model,
+    )
+
+
 def match_images_to_scenes(scene_texts, image_paths, api_key: str = "", model: str | None = None,
                            timeout: float = DEFAULT_TIMEOUT, log=None, post=None,
                            use_all_images: bool = True) -> dict:

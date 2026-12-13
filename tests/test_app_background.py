@@ -665,6 +665,7 @@ def test_close_job_button_returns_to_editor():
 # ── 🖼️ 장면 이미지 업로드 (내 이미지로 만들기) ─────────────────────────
 IMAGE_UPLOADER_KEY = "scene_images"
 UPLOAD_LABEL = "🖼️ 내 이미지로 영상 만들기"
+HYBRID_LABEL = "✨ 내 이미지 + 스톡 영상 혼합 (AI 연상)"
 
 
 def png_bytes(color=(200, 40, 40), size=(320, 560), name_fmt="PNG") -> bytes:
@@ -830,6 +831,91 @@ def test_auto_match_off_skips_gemini_key_input():
     assert has_widget(at.text_input, "gemini_key_input") is False
     caps = "\n".join(c.value for c in at.caption)
     assert "올린 순서 그대로" in caps
+
+
+# ── ✨ 내 이미지 + 스톡 영상 혼합 (AI 연상) ─────────────────────────────
+
+def test_hybrid_option_is_offered_with_upload_and_default_stays_my_images():
+    clear_gemini_env()
+    at = fresh_app(tmp_root())
+    assert has_widget(at.radio, "bg_source") is False, "이미지를 올리기 전에는 배경 소스 선택이 없습니다"
+
+    at = upload_images(at, [("a.png", png_bytes(), "image/png")])
+    radio = at.radio(key="bg_source")
+    assert list(radio.options) == [UPLOAD_LABEL, HYBRID_LABEL, "🎬 스톡 영상 (Pixabay · Pexels)"], radio.options
+    assert radio.value == UPLOAD_LABEL, "기본값은 기존처럼 내 이미지 모드입니다"
+
+
+def test_hybrid_mode_shows_gemini_and_stock_key_inputs():
+    clear_gemini_env()
+    at = fresh_app(tmp_root())
+    at = upload_images(at, [("a.png", png_bytes(), "image/png")])
+    at.radio(key="bg_source").set_value(HYBRID_LABEL).run()
+    assert not at.exception, at.exception
+
+    assert has_widget(at.checkbox, "hybrid_ai") is True
+    assert has_widget(at.text_input, "gemini_key_input") is True, "혼합 모드는 Gemini 키 안내가 필요합니다"
+    assert has_widget(at.text_input, "pixabay_key_input") is True, "혼합 모드는 스톡 키 입력창도 보여야 합니다"
+    caps = "\n".join(c.value for c in at.caption)
+    assert "혼합 모드" in caps and "연상" in caps, caps
+
+    # AI 연상을 끄면 Gemini 키 입력창은 사라지고, 대본 keywords로 찾는다고 안내한다.
+    at.checkbox(key="hybrid_ai").uncheck().run()
+    assert has_widget(at.text_input, "gemini_key_input") is False
+    assert "대본 keywords" in "\n".join(c.value for c in at.caption)
+
+
+def test_hybrid_mode_passes_mix_flag_and_shows_stock_summary():
+    clear_gemini_env()
+    root = tmp_root()
+    original = ve.build_video_sync
+    seen: dict = {}
+
+    def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
+                      output_path=None, pexels_key="", **kwargs):
+        seen.update(kwargs)
+        make_tiny_mp4(output_path)
+        meta.update({"duration": 9.0, "width": 1080, "height": 1920, "scenes": 2, "cuts": 4,
+                     "audio_duration": 9.0, "has_audio": True, "youtube_shorts": True,
+                     "image_mode": True, "image_count": 2, "images_used": 2,
+                     "transitions": 3, "transition": "fade",
+                     "hybrid_mode": True, "hybrid_stock_clips": 2, "hybrid_stock_scenes": 2,
+                     "hybrid_scene_cuts": [2, 2],
+                     "hybrid_queries": [["door open", "hallway"], ["brain network", "neuron"]],
+                     "image_note": "Gemini가 이미지를 배치하고 스톡 검색어 4개를 연상했습니다."})
+        return b""
+
+    ve.build_video_sync = capture_build
+    try:
+        at = fresh_app(root, session={
+            "script_json": json.dumps(SMALL_SCRIPT, ensure_ascii=False)})
+        at = upload_images(at, [("one.png", png_bytes(), "image/png"),
+                                ("two.png", png_bytes((30, 180, 60)), "image/png")])
+        at.radio(key="bg_source").set_value(HYBRID_LABEL).run()
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "작업이 시작되지 않았습니다"
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        assert store.get(job_id)["status"] == "done", store.get(job_id)
+        assert seen.get("mix_stock_with_images") is True, seen
+        assert seen.get("auto_match_images") is True
+        assert len(seen.get("image_paths") or []) == 2
+
+        at.run()
+        assert not at.exception, at.exception
+        caps = "\n".join(c.value for c in at.caption)
+        assert "업로드 이미지 2장" in caps, caps
+        assert "연상 스톡 클립 2컷" in caps, caps
+        assert "AI 연상 검색어: door open, hallway" in caps, caps
+    finally:
+        ve.build_video_sync = original
 
 
 # ── 대본 JSON: 끝 쉼표·스마트 따옴표·코드블록 복구 (2026-12-12) ──────────

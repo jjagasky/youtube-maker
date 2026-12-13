@@ -13,6 +13,10 @@
   **버리지 않고** 장면마다 여러 컷으로 나눠 모두 씁니다(4장면·12장 → 장면당 3컷).
   순서가 뒤죽박죽이어도 Gemini AI(선택)가 대본 흐름에 맞춰 배치하고, 키가 없으면 올린 순서대로 배치합니다.
   이 모드에서는 Pixabay/Pexels 키가 없어도 됩니다.
+- ✨ [v8] '내 이미지 + 스톡 영상 혼합 (AI 연상)': Gemini가 올린 이미지와 대본 장면을 함께 읽어
+  이미지를 배치하고, 각 장면의 **다음 화면 흐름을 연상한 짧은 영어 스톡 검색어**를 뽑습니다.
+  그러면 한 장면 안에서 내 이미지(Ken Burns) 컷과 연상된 스톡 영상 컷이 번갈아 들어갑니다.
+  키·검색 결과가 없으면 업로드 이미지(또는 카드 배경)로 안전하게 폴백하고 경고로 알립니다.
 - [v7] 화면 맨 위 초록 배지(`내 유튜브 채널`)·상단 제목 띠는 **기본으로 그리지 않습니다**(체크박스로만 켬).
   `STEP 1 ·` 같은 씬 번호 라벨도 없습니다.
 - [v7] 자막은 장면 통째가 아니라 **실제 대사 문장마다** 그 문장이 말해지는 시각에 맞춰 갈아 끼웁니다.
@@ -129,7 +133,7 @@ def load_output(path: str, size: int, mtime: float) -> bytes | None:
 def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
                   overrides: dict, output_name: str, pexels_key: str = "",
                   image_paths: list[str] | None = None, auto_match_images: bool = True,
-                  gemini_key: str = "") -> None:
+                  gemini_key: str = "", mix_stock_with_images: bool = False) -> None:
     """작업 스레드 본체 — Streamlit API를 호출하지 않고 저장소만 갱신한다."""
     store.mark_running(job_id)
     out_path = store.output_path(job_id, output_name)
@@ -142,7 +146,7 @@ def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
         ve.build_video_sync(cfg, pixabay_key, progress=report, overrides=overrides,
                             meta=meta, output_path=out_path, pexels_key=pexels_key,
                             image_paths=image_paths, auto_match_images=auto_match_images,
-                            gemini_key=gemini_key)
+                            gemini_key=gemini_key, mix_stock_with_images=mix_stock_with_images)
         # 이미지 저장 단계에서 남긴 경고(일부 실패·임시 폴더 우회)를 완성 카드에 함께 보여 준다.
         saved_warnings = list((store.get(job_id) or {}).get("image_save_warnings") or [])
         store.finish(job_id, out_path, meta, warnings=saved_warnings + list(meta.get("warnings") or []))
@@ -203,11 +207,21 @@ def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> 
                 st.warning(w)
             if meta.get("image_mode"):
                 bits = [f"업로드 이미지 {meta.get('images_used') or meta.get('image_count', 0)}장 모두 사용"]
-                if meta.get("scene_cuts"):
+                if meta.get("hybrid_mode"):
+                    bits.append(f"연상 스톡 클립 {meta.get('hybrid_stock_clips') or 0}컷 · "
+                                f"{meta.get('hybrid_stock_scenes') or 0}개 장면")
+                if meta.get("hybrid_scene_cuts"):
+                    bits.append("장면별 컷 " + "·".join(str(n) for n in meta["hybrid_scene_cuts"]))
+                elif meta.get("scene_cuts"):
                     bits.append("장면별 컷 " + "·".join(str(n) for n in meta["scene_cuts"]))
                 if meta.get("transitions"):
                     bits.append(f"컷 전환 {meta.get('transition') or 'fade'} {meta['transitions']}회")
                 st.caption(" · ".join(bits))
+                if meta.get("hybrid_mode") and meta.get("hybrid_queries"):
+                    terms = [q for qs in meta["hybrid_queries"] for q in (qs or [])]
+                    if terms:
+                        st.caption("AI 연상 검색어: " + ", ".join(terms[:8])
+                                   + (" …" if len(terms) > 8 else ""))
             if meta.get("subtitle_blocks"):
                 st.caption(f"자막: 실제 대사 {meta['subtitle_blocks']}개 구간에 맞춰 표시 · "
                            f"상단 배너 {'표시' if meta.get('top_banner') else '없음'}")
@@ -332,7 +346,8 @@ SAMPLE_LONGFORM_JSON = {
 
 st.title("유튜브 쇼츠 · 롱폼 자동 제작기 v6")
 st.caption("배경은 **스톡 영상**(Pixabay · Pexels 무료 API 키, Streamlit Secrets 저장 가능)이나 "
-           "**내 이미지 업로드**(장면마다 천천히 움직이고 fade로 이어짐 · Gemini AI 순서 자동 맞춤) 중에 고르세요. "
+           "**내 이미지 업로드**(장면마다 천천히 움직이고 fade로 이어짐 · Gemini AI 순서 자동 맞춤), "
+           "또는 이미지를 올린 뒤 **✨ 내 이미지 + 스톡 영상 혼합**(Gemini가 장면 흐름을 읽어 연상한 스톡 영상을 사이사이에) 중에 고르세요. "
            "쇼츠(9:16)와 롱폼(16:9)을 골라 만들 수 있고, 길이는 대본 분량 그대로 나옵니다.")
 
 # ── 0) 진행 중 · 최근 작업 패널 ─────────────────────────────────────────
@@ -447,6 +462,7 @@ show_top_banner = st.checkbox(
 # 업로드한 이미지를 장면마다 천천히 움직이고(Ken Burns) fade로 잇는다.
 # 순서가 뒤죽박죽이어도 Gemini 비전이 대본 흐름에 맞춰 다시 배치한다(키가 없으면 올린 순서).
 UPLOAD_LABEL = "🖼️ 내 이미지로 영상 만들기"
+HYBRID_LABEL = "✨ 내 이미지 + 스톡 영상 혼합 (AI 연상)"
 STOCK_LABEL = "🎬 스톡 영상 (Pixabay · Pexels)"
 
 st.markdown("**🖼️ 장면 이미지 직접 업로드 (선택)**")
@@ -479,7 +495,8 @@ if dropped_images:
 
 if image_uploads:
     st.caption(f"업로드한 이미지 **{len(image_uploads)}장** — 올린 이미지는 버리지 않고 장면에 나눠 **모두** 씁니다"
-               "(예: 4장면·12장 → 장면당 3컷). AI 자동 맞춤을 끄면 이 순서 그대로 배치됩니다.")
+               "(예: 4장면·12장 → 장면당 3컷). AI 자동 맞춤을 끄면 이 순서 그대로 배치됩니다. "
+               "✨ 혼합 모드를 고르면 이미지 사이에 AI가 연상한 스톡 영상이 들어갑니다.")
     cols = st.columns(4)
     for i, (name, data) in enumerate(image_uploads[:8]):
         with cols[i % 4]:
@@ -490,16 +507,20 @@ if image_uploads:
 if image_uploads:
     bg_source = st.radio(
         "배경 소스",
-        [UPLOAD_LABEL, STOCK_LABEL],
+        [UPLOAD_LABEL, HYBRID_LABEL, STOCK_LABEL],
         index=0,
         horizontal=True,
         key="bg_source",
-        help="내 이미지로 만들면 Pixabay/Pexels 키가 없어도 됩니다.",
+        help="내 이미지로 만들면 Pixabay/Pexels 키가 없어도 됩니다. "
+             "혼합(✨)은 올린 이미지를 먼저 보여 주고, Gemini가 장면 내용으로 연상한 스톡 영상을 "
+             "사이사이에 넣습니다.",
     )
 else:
     bg_source = STOCK_LABEL
 
 use_my_images = bg_source == UPLOAD_LABEL and bool(image_uploads)
+use_hybrid = bg_source == HYBRID_LABEL and bool(image_uploads)
+uses_images = use_my_images or use_hybrid
 auto_match_images = False
 gemini_key = ""
 
@@ -527,6 +548,32 @@ if use_my_images:
             st.caption("키가 없으면 올린 순서대로 배치합니다(영상 제작은 그대로 진행됩니다).")
     else:
         st.caption("자동 맞춤을 끄면 올린 순서 그대로 장면에 배치합니다.")
+elif use_hybrid:
+    st.caption("✨ **혼합 모드** — 올린 이미지를 장면마다 먼저 보여 주고, Gemini가 그 장면의 내용과 "
+               "다음 화면 흐름을 읽어 연상한 **영어 스톡 검색어**로 무료 영상을 받아 사이사이에 넣습니다. "
+               "(이미지가 장면보다 적으면 핵심 장면에만 이미지가 들어갑니다.)")
+    auto_match_images = st.checkbox(
+        "Gemini AI 연상 사용 (이미지 배치 + 스톡 검색어)",
+        value=True,
+        key="hybrid_ai",
+        help="끄면 올린 순서대로 이미지를 배치하고 대본의 keyword·keywords로만 스톡 영상을 찾습니다.",
+    )
+    if auto_match_images:
+        gemini_saved = saved_secret("GEMINI_API_KEY")
+        gemini_typed = st.text_input(
+            "Gemini API 키 (이미지 배치 + 스톡 연상)",
+            type="password",
+            key="gemini_key_input",
+            help="aistudio.google.com/apikey 에서 무료로 발급받을 수 있습니다. "
+                 "Streamlit Secrets에 GEMINI_API_KEY로 저장해 두면 입력하지 않아도 됩니다.",
+        )
+        if gemini_saved:
+            st.caption("✅ 저장된 Secrets 키를 사용 중입니다 (새 키를 입력하면 덮어씁니다) — GEMINI_API_KEY")
+        gemini_key = resolve_api_key(gemini_typed, gemini_saved)
+        if not gemini_key:
+            st.caption("키가 없으면 대본 keywords와 올린 순서로 진행합니다(영상 제작은 그대로).")
+    else:
+        st.caption("AI 연상을 끄면 올린 순서와 대본 keywords로 스톡 영상을 찾습니다.")
 
 pixabay_saved = saved_secret("PIXABAY_API_KEY")
 pexels_saved = saved_secret("PEXELS_API_KEY")
@@ -537,6 +584,9 @@ if use_my_images:
     st.caption("🖼️ 내 이미지로 만들 때는 배경 영상 API 키가 필요 없습니다.")
 else:
     st.markdown("**🎞️ 배경 영상 API 키** (선택 사항)")
+    if use_hybrid:
+        st.caption("✨ 혼합 모드에서 이미지 사이에 넣을 스톡 영상을 받으려면 키가 필요합니다. "
+                   "키가 없으면 내 이미지만으로 만듭니다.")
     pixabay_typed = st.text_input(
         "Pixabay 무료 API 키",
         type="password",
@@ -782,7 +832,7 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
             )
     elif not [sc for sc in (parsed_cfg.get("scenes") or []) if sc]:
         st.error("scenes에 장면이 하나도 없습니다. 대본(JSON)을 확인해 주세요.")
-    elif use_my_images and not image_uploads:
+    elif uses_images and not image_uploads:
         st.error("내 이미지로 만들려면 이미지를 1장 이상 올려 주세요.")
     else:
         # 오래된 임시 작업을 먼저 정리하고 새 작업을 만든다.
@@ -806,7 +856,7 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
         # 업로드 이미지는 이 실행이 끝나면 사라질 수 있으므로, 스레드를 띄우기 전에
         # 작업 폴더에 파일로 내려 두고 경로만 넘긴다(백그라운드 스레드에서도 접근 가능).
         image_paths: list[str] = []
-        if use_my_images:
+        if uses_images:
             save_error = ""
             try:
                 image_paths = store.save_uploaded_images(job["id"], image_uploads)
@@ -830,7 +880,8 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
         thread = threading.Thread(
             target=run_video_job,
             args=(store, job["id"], parsed_cfg, pixabay_key, dict(overrides),
-                  job["output_name"], pexels_key, image_paths, auto_match_images, gemini_key),
+                  job["output_name"], pexels_key, image_paths, auto_match_images, gemini_key,
+                  use_hybrid),
             name=f"ytm-{job['id']}",
             daemon=True,
         )
