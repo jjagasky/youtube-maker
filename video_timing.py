@@ -218,6 +218,10 @@ YOUTUBE_SHORTS_MAX_SECONDS = 180.0
 # 한국어 TTS 실측 근사값(ko-KR-HyunsuMultilingualNeural, rate +0% 기준).
 # rate +4%에서 65자 → 9.10초(7.14자/초)로 측정되어 그 역수를 기본값으로 둔다.
 CHARS_PER_SECOND_KO = 6.7
+# 영어 TTS 실측 근사값(en-US-AndrewNeural, rate +0%, 2026-12-13 측정):
+# 596자 → 33.86초 ≈ 17.6자/초. 영어는 같은 글자 수라도 한국어보다 훨씬 빨리 지나가므로
+# 영어 대본은 이 값으로 길이를 추정해야 미리보기가 실제와 맞는다.
+CHARS_PER_SECOND_EN = 17.6
 
 
 def estimate_speech_seconds(text: str, rate_pct: int = 0, chars_per_second: float = CHARS_PER_SECOND_KO) -> float:
@@ -230,7 +234,8 @@ def estimate_speech_seconds(text: str, rate_pct: int = 0, chars_per_second: floa
 
 
 def estimate_script(scenes, rate_pct: int = 0, sentence_gap: float = 0.2,
-                    scene_lead: float = 0.1, scene_tail: float = 0.35) -> dict:
+                    scene_lead: float = 0.1, scene_tail: float = 0.35,
+                    chars_per_second: float = CHARS_PER_SECOND_KO) -> dict:
     """대본 전체의 글자 수·문장 수·예상 길이(초)를 계산한다.
 
     실제 길이는 TTS 합성 뒤 실측값으로 정해지지만, 생성 전에 '3분을 넘는지'를
@@ -249,7 +254,7 @@ def estimate_script(scenes, rate_pct: int = 0, sentence_gap: float = 0.2,
         sentence_count += len(sents)
         seconds += scene_lead + scene_tail
         for sent in sents:
-            seconds += estimate_speech_seconds(sent, rate_pct)
+            seconds += estimate_speech_seconds(sent, rate_pct, chars_per_second)
         if len(sents) > 1:
             seconds += sentence_gap * (len(sents) - 1)
     return {

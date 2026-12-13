@@ -1006,6 +1006,77 @@ def test_image_save_failure_reason_reaches_job_card():
         jm.JobStore.save_uploaded_images = original
 
 
+# ── 영어 대본 → 영어 원어민 음성 자동 전환 (2026-12-13) ────────────────
+ENGLISH_SCRIPT = {
+    "mode": "longform",
+    "format": "longform_720p",
+    "language": "en",
+    "voice": "en-US-AndrewNeural",
+    "rate": "0%",
+    "pitch": "0Hz",
+    "title": "The Dark Truth Behind Kongjwi and Patjwi",
+    "output_name": "en.mp4",
+    "scenes": [
+        {"heading": "The Cold Night",
+         "narration": "We all grew up thinking Kongjwi and Patjwi was a sweet fairy tale.",
+         "subtitle": "A chilling original legend."},
+    ],
+}
+
+
+def test_english_script_shows_native_voice_and_passes_it_to_engine():
+    """영어 대본 + 기본 톤 프리셋 → 화면 안내도 엔진에 넘기는 값도 영어 원어민 음성."""
+    root = tmp_root()
+    original = ve.build_video_sync
+    seen: dict = {}
+
+    def capture_build(cfg, pixabay_key="", progress=None, overrides=None, meta=None,
+                      output_path=None, pexels_key="", **kwargs):
+        seen["opts"] = ve.resolve_options(cfg, overrides)
+        make_tiny_mp4(output_path)
+        meta.update({"duration": 12.0, "width": 1280, "height": 720, "scenes": 1, "cuts": 1,
+                     "audio_duration": 12.0, "has_audio": True, "youtube_shorts": False,
+                     "voice": seen["opts"]["voice"],
+                     "voice_label": ve.voice_label(seen["opts"]["voice"]),
+                     "rate_pct": seen["opts"]["rate_pct"], "pitch_hz": seen["opts"]["pitch_hz"]})
+        return b""
+
+    ve.build_video_sync = capture_build
+    try:
+        at = fresh_app(root, session={"script_json": json.dumps(ENGLISH_SCRIPT, ensure_ascii=False)})
+        assert not at.exception, at.exception
+
+        # 음성 선택지에 영어 원어민 목소리가 있고, 실제 적용될 음성으로 Andrew가 안내된다.
+        voice_box = [sb for sb in at.selectbox if sb.label == "음성"][0]
+        assert any("Andrew" in opt for opt in voice_box.options), voice_box.options
+        caps = "\n".join(c.value for c in at.caption)
+        assert "Andrew" in caps and "영어 대본이라 원어민 음성 자동 적용" in caps, caps
+        assert "현수" not in caps, caps
+
+        at.button(key="start_job").click().run()
+        assert not at.exception, at.exception
+        job_id = at.query_params.get("job")
+        job_id = job_id[0] if isinstance(job_id, list) else job_id
+        assert job_id, "영어 대본으로 작업이 시작되지 않았습니다"
+
+        store = jm.JobStore(root=root)
+        deadline = time.time() + 20
+        while time.time() < deadline and store.get(job_id)["status"] not in ("done", "error"):
+            time.sleep(0.05)
+        assert store.get(job_id)["status"] == "done", store.get(job_id)
+
+        # 엔진이 실제로 받은 값: 한국어 목소리가 아니라 JSON의 영어 음성 + 0%/0Hz
+        assert seen["opts"]["voice"] == "en-US-AndrewNeural", seen["opts"]
+        assert seen["opts"]["rate_pct"] == 0 and seen["opts"]["pitch_hz"] == 0, seen["opts"]
+
+        at.run()
+        assert not at.exception, at.exception
+        done_caps = "\n".join(c.value for c in at.caption)
+        assert "음성: 🇺🇸 Andrew" in done_caps and "0%" in done_caps, done_caps
+    finally:
+        ve.build_video_sync = original
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

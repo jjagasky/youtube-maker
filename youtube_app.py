@@ -222,6 +222,8 @@ def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
 
     try:
         meta: dict = {}
+        # overrides에는 UI 톤 프리셋이 그대로 들어온다. 영어 대본에 기본 한국어 프리셋이
+        # 실려 와도 build_video_sync → resolve_options가 영어 원어민 음성으로 바꿔 준다.
         ve.build_video_sync(cfg, pixabay_key, progress=report, overrides=overrides,
                             meta=meta, output_path=out_path, pexels_key=pexels_key,
                             image_paths=image_paths, auto_match_images=auto_match_images,
@@ -288,6 +290,11 @@ def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> 
                 f"장면 {meta.get('scenes', '-')}개 / 컷 {meta.get('cuts', '-')}개 · "
                 f"{size / (1024 * 1024):.1f}MB"
             )
+            if meta.get("voice"):
+                st.caption(
+                    f"🔊 음성: {meta.get('voice_label') or ve.voice_label(meta['voice'])} · "
+                    f"속도 {int(meta.get('rate_pct') or 0):+d}% · 피치 {int(meta.get('pitch_hz') or 0):+d}Hz"
+                )
             for w in job.get("warnings") or []:
                 st.warning(w)
             if meta.get("image_mode"):
@@ -742,7 +749,8 @@ with st.expander("🎙️ 음성 톤 설정 (기본: 차분한 중저음)", expa
     pitch_hz = st.slider("피치 (Hz · 낮을수록 중저음)", min_value=-15, max_value=6,
                          value=int(default_pitch), step=1, key=f"pitch_{tone}")
     st.caption("프리셋을 고른 뒤 슬라이더로 중저음·속도를 더 다듬을 수 있습니다. "
-               "'JSON 설정 그대로'를 고르면 아래 대본 안의 voice/rate/pitch 값이 쓰입니다.")
+               "'JSON 설정 그대로'를 고르면 아래 대본 안의 voice/rate/pitch 값이 쓰입니다. "
+               "영어 대본은 자동으로 영어 원어민 음성이 적용됩니다.")
 
 # ── 2) 대본(JSON) ──────────────────────────────────────────────────────
 # 위젯(key="script_json") 값을 스크립트 안에서 바꾸면 StreamlitAPIException이 난다.
@@ -901,17 +909,31 @@ if script_notes:
     st.caption("🔧 대본에서 찾은 형식 문제를 자동으로 고쳐 읽었습니다 — " + " · ".join(script_notes))
 
 if isinstance(parsed_cfg, dict) and parsed_cfg.get("scenes"):
+    english_script = ve.is_english_script(parsed_cfg)
     try:
         stats = ve.estimate_script(parsed_cfg, overrides)
+        resolved = ve.resolve_options(parsed_cfg, overrides)
     except Exception:
         stats = None
+        resolved = None
     if stats:
         m1, m2, m3 = st.columns(3)
         m1.metric("장면", f"{stats['scenes']}개")
         m2.metric("대본 분량", f"{stats['chars']:,}자")
         m3.metric("예상 길이", ve.format_seconds(stats["seconds"]))
 
-        rate_now = int(overrides.get("rate_pct", 4))
+        # 실제로 쓰일 목소리를 보여 준다 — 영어 대본은 기본 한국어 톤 대신 원어민 음성으로
+        # 자동 전환되므로(ve.resolve_options), 화면에서 바로 확인할 수 있게 한다.
+        if resolved:
+            voice_bits = [f"🔊 음성: {ve.voice_label(resolved['voice'])}",
+                          f"속도 {int(resolved['rate_pct']):+d}%", f"피치 {int(resolved['pitch_hz']):+d}Hz"]
+            note = " · 영어 대본이라 원어민 음성 자동 적용" if english_script and not ve.is_korean_voice(resolved["voice"]) else ""
+            st.caption(" · ".join(voice_bits) + note)
+            if english_script and ve.is_korean_voice(resolved["voice"]):
+                st.warning("영어 대본인데 한국어 목소리로 읽게 됩니다. 음성 톤 설정에서 "
+                           "영어 원어민 목소리(🇺🇸 Andrew·Brian·Ava)를 골라 주세요.")
+
+        rate_now = int(resolved["rate_pct"]) if resolved else int(overrides.get("rate_pct", 4))
         if format_key == "shorts":
             if ve.will_be_youtube_shorts(stats["seconds"], fmt["width"], fmt["height"]):
                 st.warning(
@@ -922,7 +944,7 @@ if isinstance(parsed_cfg, dict) and parsed_cfg.get("scenes"):
             else:
                 st.caption("3분을 넘는 세로 영상은 유튜브에 일반 동영상으로 올라갑니다.")
         else:
-            need_chars = max(0, ve.chars_needed_for(270, rate_now) - stats["chars"])
+            need_chars = max(0, ve.chars_needed_for(270, rate_now, english_script) - stats["chars"])
             if stats["seconds"] < 240:
                 st.info(
                     f"4분 30초(270초) 분량을 원하시면 대본을 약 **{need_chars:,}자** 더 늘리면 됩니다. "

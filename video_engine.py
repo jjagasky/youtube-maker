@@ -97,19 +97,41 @@ DEFAULT_FPS = vt.VIDEO_FPS
 
 # ── 음성 기본값 (살짝 중저음 + 차분한 속도) ────────────────────────────────
 DEFAULT_VOICE = "ko-KR-HyunsuMultilingualNeural"
+# 2026-12-13: 한국어 목소리(현수)로 영어 대본을 읽으면 콩글리쉬처럼 들린다.
+# → 영어 대본은 영어 원어민 목소리로 읽는다(자동 전환 · resolve_options 참고).
+ENGLISH_DEFAULT_VOICE = "en-US-AndrewNeural"
+DEFAULT_TONE = "차분한 중저음 (기본)"
 VOICE_OPTIONS = {
     "현수 (남성 · 차분한 멀티링구얼)": "ko-KR-HyunsuMultilingualNeural",
     "인준 (남성 · 또렷한 낭독)": "ko-KR-InJoonNeural",
     "선히 (여성 · 부드러운 낭독)": "ko-KR-SunHiNeural",
+    "🇺🇸 Andrew (영어 남성 · 자연스러운 다큐)": "en-US-AndrewNeural",
+    "🇺🇸 Brian (영어 남성 · 묵직한 내레이션)": "en-US-BrianNeural",
+    "🇺🇸 Ava (영어 여성 · 차분한 스토리텔링)": "en-US-AvaNeural",
 }
 TONE_PRESETS = {
-    "차분한 중저음 (기본)": {"voice": DEFAULT_VOICE, "rate": 4, "pitch": -6},
+    DEFAULT_TONE: {"voice": DEFAULT_VOICE, "rate": 4, "pitch": -6},
     "조금 더 깊은 중저음": {"voice": DEFAULT_VOICE, "rate": 2, "pitch": -9},
     "차분한 여성 톤": {"voice": "ko-KR-SunHiNeural", "rate": 4, "pitch": -4},
     "또렷한 남성 톤": {"voice": "ko-KR-InJoonNeural", "rate": 5, "pitch": -4},
     "밝고 경쾌한 톤": {"voice": DEFAULT_VOICE, "rate": 10, "pitch": 0},
+    "영어 다큐 내레이션 (Andrew)": {"voice": "en-US-AndrewNeural", "rate": 0, "pitch": 0},
     "JSON 설정 그대로": None,
 }
+# 목소리 ID → 화면에 보여 줄 이름(완성 카드·안내 문구용)
+VOICE_LABELS = {voice: label for label, voice in VOICE_OPTIONS.items()}
+
+
+def voice_label(voice: str) -> str:
+    """목소리 ID를 사람이 읽는 이름으로 — 목록에 없으면 ID 그대로."""
+    voice = str(voice or "").strip()
+    return VOICE_LABELS.get(voice, voice)
+
+
+def is_korean_voice(voice: str) -> bool:
+    """한국어 목소리(ko-…)인지 — 영어 대본에 쓰면 콩글리쉬가 된다."""
+    return str(voice or "").strip().lower().startswith("ko")
+
 
 DEFAULTS = {
     "fps": DEFAULT_FPS,
@@ -1190,33 +1212,87 @@ def resolve_format(cfg: dict | None = None, overrides: dict | None = None) -> di
     return out
 
 
+def is_english_script(cfg: dict) -> bool:
+    """대본이 영어인지 — 자막 언어 판별(`subtitles.script_language`)과 같은 규칙을 쓴다.
+
+    - JSON이 `"language": "en"`처럼 언어를 밝히면 그 값을 따른다.
+    - 밝히지 않았으면 장면에서 실제로 읽는 문장에 한글이 없고 영문이 대부분이면 영어로 본다.
+    목소리와 자막이 서로 다른 언어로 판단되지 않게 한 곳의 규칙만 쓴다.
+    """
+    try:
+        return sub.script_language(cfg or {}) == "en"
+    except Exception:  # noqa: BLE001 — 판별 실패로 제작을 막지 않는다
+        return False
+
+
+def english_voice_defaults(cfg: dict) -> dict:
+    """영어 대본의 음성 기본값.
+
+    우선순위: JSON의 `voice`(영어 등 한국어가 아닌 목소리) → 없거나 `ko-…`면
+    `ENGLISH_DEFAULT_VOICE`. 속도·피치는 JSON 값이 있으면 그것, 없으면 0%/0Hz
+    (한국어 프리셋의 +4%·-6Hz를 영어에 그대로 쓰면 둔탁해진다).
+    """
+    cfg = cfg or {}
+    voice = str(cfg.get("voice") or "").strip()
+    if not voice or is_korean_voice(voice):
+        voice = ENGLISH_DEFAULT_VOICE
+    return {
+        "voice": voice,
+        "rate_pct": vt.parse_percent(cfg.get("rate"), 0),
+        "pitch_hz": _parse_pitch(cfg.get("pitch"), 0),
+    }
+
+
 def resolve_options(cfg: dict, overrides: dict | None = None) -> dict:
     fmt = resolve_format(cfg, overrides)
     opts = dict(DEFAULTS)
     if fmt["is_longform"]:
         # 롱폼은 컷 호흡을 길게(기본 3.5~7.0초). JSON에서 직접 지정하면 그 값이 우선.
         opts.update(LONGFORM_DEFAULTS)
+    cfg = cfg or {}
     overrides = overrides or {}
 
     # 톤 프리셋
     tone = overrides.get("tone")
     preset = TONE_PRESETS.get(tone) if tone else None
-    if preset:
+    english = is_english_script(cfg)
+
+    # 2026-12-13: 영어 대본 + UI 기본값(한국어 프리셋 '차분한 중저음 (기본)' + 현수)이면
+    # 그 기본값은 '고르지 않은 값'이다. 이대로 두면 한국어 목소리가 영어를 읽어
+    # 콩글리쉬처럼 들리므로, JSON의 영어 음성(없으면 en-US 기본)으로 자동 전환한다.
+    # UI에서 영어 목소리(Brian·Ava)나 다른 프리셋을 직접 골랐다면 그 선택을 존중한다.
+    auto_english = bool(
+        english and preset and tone == DEFAULT_TONE
+        and str(overrides.get("voice") or DEFAULT_VOICE) == DEFAULT_VOICE
+    )
+
+    if auto_english:
+        opts.update(english_voice_defaults(cfg))
+        # 그래도 사용자가 기본 프리셋과 다르게 움직인 슬라이더(속도·피치)는 존중한다.
+        for key, preset_key in (("rate_pct", "rate"), ("pitch_hz", "pitch")):
+            value = overrides.get(key)
+            if value is not None and int(value) != int(preset[preset_key]):
+                opts[key] = int(value)
+    elif preset:
         opts["voice"] = preset["voice"]
         opts["rate_pct"] = int(preset["rate"])
         opts["pitch_hz"] = int(preset["pitch"])
+    elif english:
+        # 'JSON 설정 그대로'인데 JSON에 voice가 없어도 한국어 목소리로 떨어지지 않게.
+        opts.update(english_voice_defaults(cfg))
     else:
         opts["voice"] = cfg.get("voice") or DEFAULT_VOICE
         opts["rate_pct"] = vt.parse_percent(cfg.get("rate"), 4)
-        opts["pitch_hz"] = int(re.sub(r"[^-\d]", "", str(cfg.get("pitch", "-6"))) or -6)
+        opts["pitch_hz"] = _parse_pitch(cfg.get("pitch"), -6)
 
-    # 직접 조절값이 있으면 최우선
-    if overrides.get("voice"):
-        opts["voice"] = overrides["voice"]
-    if overrides.get("rate_pct") is not None:
-        opts["rate_pct"] = int(overrides["rate_pct"])
-    if overrides.get("pitch_hz") is not None:
-        opts["pitch_hz"] = int(overrides["pitch_hz"])
+    # 직접 조절값이 있으면 최우선 (자동 영어 전환 때는 위에서 이미 반영했다)
+    if not auto_english:
+        if overrides.get("voice"):
+            opts["voice"] = overrides["voice"]
+        if overrides.get("rate_pct") is not None:
+            opts["rate_pct"] = int(overrides["rate_pct"])
+        if overrides.get("pitch_hz") is not None:
+            opts["pitch_hz"] = int(overrides["pitch_hz"])
 
     for key in ("fps", "cut_min", "cut_max", "sentence_gap", "scene_lead", "scene_tail", "rate_jitter", "crf"):
         if key in cfg and cfg[key] is not None:
@@ -1232,6 +1308,15 @@ def resolve_options(cfg: dict, overrides: dict | None = None) -> dict:
 
 def _rate_string(pct: int) -> str:
     return vt.format_percent(pct)
+
+
+def _parse_pitch(value, default: int) -> int:
+    """'-6Hz' / '-9' / 0 → 정수 Hz(읽을 수 없으면 기본값)."""
+    text = re.sub(r"[^-\d]", "", str(value if value is not None else ""))
+    try:
+        return int(text)
+    except ValueError:
+        return int(default)
 
 
 def _pitch_string(hz: int) -> str:
@@ -1251,18 +1336,23 @@ def _progress(cb, frac: float, text: str) -> None:
 def estimate_script(cfg: dict, overrides: dict | None = None) -> dict:
     """대본(JSON)의 글자 수·문장 수·예상 길이(초)를 반환한다(생성 전 미리보기)."""
     opts = resolve_options(cfg or {}, overrides)
+    # 영어는 글자당 말하는 시간이 짧아 한국어 기준으로 계산하면 실제의 두 배 넘게 나온다.
+    cps = vt.CHARS_PER_SECOND_EN if is_english_script(cfg or {}) else vt.CHARS_PER_SECOND_KO
     stats = vt.estimate_script(
         (cfg or {}).get("scenes") or [],
         rate_pct=int(opts.get("rate_pct", 0)),
         sentence_gap=float(opts.get("sentence_gap", 0.2)),
         scene_lead=float(opts.get("scene_lead", 0.1)),
         scene_tail=float(opts.get("scene_tail", 0.35)),
+        chars_per_second=cps,
     )
     return stats
 
 
-def chars_needed_for(seconds: float, rate_pct: int = 0) -> int:
-    return vt.chars_needed_for(seconds, rate_pct)
+def chars_needed_for(seconds: float, rate_pct: int = 0, english: bool = False) -> int:
+    """목표 길이(초)에 필요한 대략적인 글자 수 — 영어 대본은 영어 말 속도로 계산한다."""
+    return vt.chars_needed_for(seconds, rate_pct,
+                               vt.CHARS_PER_SECOND_EN if english else vt.CHARS_PER_SECOND_KO)
 
 
 def will_be_youtube_shorts(seconds: float, width: int, height: int) -> bool:
@@ -1318,6 +1408,12 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
 
     opts = resolve_options(cfg, overrides)
     fps = opts["fps"]
+    # 영어 대본을 (사용자가 직접 고른) 한국어 목소리로 읽게 되면 미리 알린다.
+    if is_english_script(cfg) and is_korean_voice(opts.get("voice")):
+        warnings.append(
+            f"영어 대본인데 한국어 목소리({voice_label(opts['voice'])})로 읽었습니다. "
+            "'🎙️ 음성 톤 설정'에서 영어 원어민 목소리(Andrew·Brian·Ava)를 고르면 발음이 자연스럽습니다."
+        )
     W, H = fmt["width"], fmt["height"]
     orientation = "portrait" if mode == "shorts" else "landscape"
     total = len(scenes)
@@ -1806,6 +1902,11 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 "top_banner": bool(show_top),
                 "subtitle_mode": "dialogue",
                 "subtitle_blocks": subtitle_count,
+                "voice": opts["voice"],
+                "voice_label": voice_label(opts["voice"]),
+                "rate_pct": int(opts["rate_pct"]),
+                "pitch_hz": int(opts["pitch_hz"]),
+                "script_language": "en" if is_english_script(cfg) else "ko",
             })
             if subtitle_bundle:
                 meta.update({
