@@ -127,6 +127,16 @@ def test_can_xfade_rejects_too_short_scenes():
     assert vt.can_xfade([150, 120], 0) is False
 
 
+def test_plan_cuts_single_short_scene_does_not_crash():
+    """min_cut보다 짧은 한 장면(예: 한 문장 마무리)도 구간 하나로 안전하게 나뉜다.
+
+    2026-12-13: 합칠 이웃이 없는데도 이웃을 찾다가 IndexError가 나던 문제를 고쳤다(자막 E2E에서 발견).
+    """
+    assert vt.plan_cuts([0.1], 1.95, 3.5, 7.0) == [(0.0, 1.95)]
+    assert vt.plan_cuts([0.1], 1.5, 2.2, 4.5) == [(0.0, 1.5)]
+    assert vt.plan_cuts([], 1.2, 2.2, 4.5) == [(0.0, 1.2)]
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

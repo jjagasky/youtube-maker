@@ -21,6 +21,11 @@
   `STEP 1 ·` 같은 씬 번호 라벨도 없습니다.
 - [v7] 자막은 장면 통째가 아니라 **실제 대사 문장마다** 그 문장이 말해지는 시각에 맞춰 갈아 끼웁니다.
   좌우 여백을 두고 자동 줄바꿈(최대 3줄)하며, 쇼츠 하단 UI(약 220px)를 침범하지 않는 위치에 깔립니다.
+- [v9] 📝 **자막 파일(.srt) 함께 만들기**: 영상에서 실제로 말하는 문장 시각에 1:1로 맞춘 `.srt`를
+  MP4 옆에 함께 만들어 완성 카드에서 바로 내려받습니다(원어 자막 + 한국어 자막).
+  한국어 자막은 ① 대본 장면의 `ko_narration`(ko_text · subtitle_ko) 문장을 그 장면 타임라인에 배분해
+  만들고, ② 영어 대본이면 Gemini(`GEMINI_API_KEY`)로 한 번에 번역합니다. 키·API가 없거나 실패하면
+  원어 자막만 남기고 이유를 경고로 알립니다(영상 제작은 그대로 진행).
 - 한 장면(STEP) 안에서도 2~3컷 이상으로 잘라 화면이 자주 바뀝니다
 - 음성은 문장 단위로 합성해 실제 오디오 길이에 영상 길이를 1:1로 맞춥니다
 - API 키가 없거나 검색 결과가 없을 때는 다크 그라데이션 카드 배경으로 자동 대체
@@ -43,6 +48,7 @@ import streamlit as st
 import image_matcher as im
 import jobs as jm
 import script_json as sj
+import subtitles as sub
 import video_engine as ve
 from api_keys import resolve_api_key, saved_secret
 
@@ -130,10 +136,83 @@ def load_output(path: str, size: int, mtime: float) -> bytes | None:
         return None
 
 
+@st.cache_data(show_spinner=False, max_entries=16)
+def load_side_text(path: str, size: int, mtime: float) -> str:
+    """자막(.srt)처럼 옆에 둔 작은 텍스트 파일을 읽는다(경로·크기·수정시각이 같으면 캐시)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def srt_payload(meta: dict, text_key: str, path_key: str) -> str:
+    """meta에 담긴 자막 본문을 쓰고, 없으면(예전 작업) 옆에 저장된 파일에서 읽는다."""
+    text = str((meta or {}).get(text_key) or "")
+    if text:
+        return text
+    path = str((meta or {}).get(path_key) or "")
+    if not path:
+        return ""
+    try:
+        size = os.path.getsize(path)
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return ""
+    return load_side_text(path, size, mtime)
+
+
+def render_subtitle_downloads(job: dict, meta: dict) -> None:
+    """완성 카드의 .srt 다운로드 버튼 — 한국어 자막과 (서로 다를 때) 원어 자막."""
+    meta = meta or {}
+    ko_text = srt_payload(meta, "ko_srt_text", "ko_srt_path")
+    srt_text = srt_payload(meta, "srt_text", "srt_path")
+    if not ko_text and not srt_text:
+        return
+
+    job_id = str(job.get("id") or "job")
+    names = sub.srt_download_names(job.get("output_name"), meta)
+    if ko_text:
+        st.download_button(
+            label="📝 한국어 자막 다운로드 (.srt)",
+            data=ko_text.encode("utf-8"),
+            file_name=names["ko"],
+            mime="application/x-subrip",
+            use_container_width=True,
+            key=f"dl_ko_{job_id}",
+        )
+    if srt_text and srt_text != ko_text:
+        label = "📝 원어 자막 다운로드 (.srt)" if meta.get("srt_language") != "en" \
+            else "📝 영어 원어 자막 다운로드 (.srt)"
+        st.download_button(
+            label=label,
+            data=srt_text.encode("utf-8"),
+            file_name=names["original"],
+            mime="application/x-subrip",
+            use_container_width=True,
+            key=f"dl_srt_{job_id}",
+        )
+    if ko_text or srt_text:
+        bits: list[str] = []
+        source = meta.get("ko_srt_source")
+        if source == "gemini":
+            bits.append("한국어 자막: Gemini 자동 번역")
+        elif source == "script":
+            bits.append("한국어 자막: 대본의 ko_narration")
+        elif source == "original":
+            bits.append("한국어 대본 그대로")
+        cues = meta.get("ko_srt_cues") or meta.get("srt_cues")
+        if cues:
+            bits.append(f"자막 {cues}줄")
+        note = "유튜브 스튜디오 → 자막 → 업로드에서 .srt를 올리면 됩니다."
+        st.caption(" · ".join(bits) + (" — " if bits else "") + note)
+
+
 def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
                   overrides: dict, output_name: str, pexels_key: str = "",
                   image_paths: list[str] | None = None, auto_match_images: bool = True,
-                  gemini_key: str = "", mix_stock_with_images: bool = False) -> None:
+                  gemini_key: str = "", mix_stock_with_images: bool = False,
+                  make_subtitles: bool = True) -> None:
     """작업 스레드 본체 — Streamlit API를 호출하지 않고 저장소만 갱신한다."""
     store.mark_running(job_id)
     out_path = store.output_path(job_id, output_name)
@@ -146,9 +225,15 @@ def run_video_job(store: jm.JobStore, job_id: str, cfg: dict, pixabay_key: str,
         ve.build_video_sync(cfg, pixabay_key, progress=report, overrides=overrides,
                             meta=meta, output_path=out_path, pexels_key=pexels_key,
                             image_paths=image_paths, auto_match_images=auto_match_images,
-                            gemini_key=gemini_key, mix_stock_with_images=mix_stock_with_images)
+                            gemini_key=gemini_key, mix_stock_with_images=mix_stock_with_images,
+                            make_subtitles=make_subtitles)
         # 이미지 저장 단계에서 남긴 경고(일부 실패·임시 폴더 우회)를 완성 카드에 함께 보여 준다.
         saved_warnings = list((store.get(job_id) or {}).get("image_save_warnings") or [])
+        # 렌더가 끝났으니 업로드 이미지는 '완성' 처리 **전에** 정리한다.
+        # (완성 상태를 본 화면·테스트가 바로 확인해도 임시 이미지가 남지 않게 — 순서 경쟁 제거)
+        if image_paths:
+            store.discard_images(job_id)
+            image_paths = None
         store.finish(job_id, out_path, meta, warnings=saved_warnings + list(meta.get("warnings") or []))
     except Exception as e:  # noqa: BLE001 — 어떤 예외든 화면에 남긴다
         detail = str(e).strip() or type(e).__name__
@@ -237,6 +322,8 @@ def render_job_panel(store: jm.JobStore, job: dict, is_current: bool = True) -> 
                 use_container_width=True,
                 key=f"dl_{job['id']}",
             )
+            # 2026-12-13: 영상과 함께 만든 .srt 자막(한국어 · 원어) 다운로드
+            render_subtitle_downloads(job, meta)
             st.caption("작업 파일은 서버에 2시간까지만 보관됩니다. 지금 다운로드해 두세요.")
 
     if is_current and status in jm.ACTIVE_STATUSES:
@@ -457,6 +544,25 @@ show_top_banner = st.checkbox(
     help="켜면 화면 위쪽에 채널 배지와 영상 제목을 얹습니다. 기본값은 꺼짐이라 "
          "사진·영상이 가려지지 않고, 자막만 아래쪽에 깔립니다.",
 )
+
+# ── 1-a) .srt 자막 파일 함께 만들기 (2026-12-13) ───────────────────────
+# 영상에서 실제로 말하는 문장 시각에 맞춘 .srt를 MP4 옆에 함께 만든다.
+# 대본이 영어면 Gemini(GEMINI_API_KEY)로 한국어 자막도 한 번에 번역해 준다.
+make_subtitles = st.checkbox(
+    "📝 자막 파일(.srt) 함께 만들기 (한국어 번역 포함)",
+    value=True,
+    key="make_subtitles",
+    help="영상에서 실제로 말하는 문장 시각에 1:1로 맞춘 .srt 자막을 만들어 MP4와 함께 받을 수 있게 합니다. "
+         "대본 장면에 ko_narration(한국어 문장)을 넣었거나 대본이 한국어면 그 문장 그대로, "
+         "영어 대본이면 Gemini가 한국어로 번역해서 유튜브 스튜디오에 바로 올릴 수 있게 합니다.",
+)
+subtitle_gemini_saved = saved_secret("GEMINI_API_KEY")
+if make_subtitles:
+    if subtitle_gemini_saved:
+        st.caption("✅ 저장된 GEMINI_API_KEY로 영어 대본의 한국어 자막까지 함께 만듭니다.")
+    else:
+        st.caption("키 없이도 한국어 대본·`ko_narration`(장면별 한국어 문장)은 한국어 자막이 만들어집니다. "
+                   "영어 대본을 한국어 자막으로 바꾸려면 GEMINI_API_KEY가 필요합니다.")
 
 # ── 1-b) 내 이미지로 만들기 (선택) ─────────────────────────────────────
 # 업로드한 이미지를 장면마다 천천히 움직이고(Ken Burns) fade로 잇는다.
@@ -773,6 +879,10 @@ if preset is not None:
         }
     )
 
+# 자막 번역도 같은 Gemini 키를 쓴다(이미지 모드에서 입력한 키 → 저장된 Secrets 키 순서).
+# 이미지 자동 맞춤을 쓰지 않는 모드(스톡 영상)에서는 화면에 키 입력창이 없으므로 Secrets 키만 쓴다.
+job_gemini_key = gemini_key or (subtitle_gemini_saved if make_subtitles else "")
+
 # ── 3) 대본 분량 미리보기 ───────────────────────────────────────────────
 parsed_cfg = None
 stats = None
@@ -880,8 +990,8 @@ if st.button("영상 만들기", type="primary", use_container_width=True, key="
         thread = threading.Thread(
             target=run_video_job,
             args=(store, job["id"], parsed_cfg, pixabay_key, dict(overrides),
-                  job["output_name"], pexels_key, image_paths, auto_match_images, gemini_key,
-                  use_hybrid),
+                  job["output_name"], pexels_key, image_paths, auto_match_images, job_gemini_key,
+                  use_hybrid, make_subtitles),
             name=f"ytm-{job['id']}",
             daemon=True,
         )

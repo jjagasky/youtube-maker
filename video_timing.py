@@ -122,7 +122,8 @@ def plan_cuts(
         i = 0
         while i < len(segs):
             dur = segs[i][1] - segs[i][0]
-            if dur < min_cut:
+            # 한 구간만 남았으면 더 합칠 이웃이 없다(짧은 한 장면 영상에서 인덱스 오류 방지).
+            if dur < min_cut and len(segs) > 1:
                 if i == 0:
                     j = 1
                 elif i == len(segs) - 1:

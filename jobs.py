@@ -9,6 +9,8 @@
  - 작업 폴더: <root>/<job_id>/     (기본 root = $YTM_JOBS_DIR 또는 /tmp/ytm_jobs)
      job.json  작업 상태·진행률·진행 문구·메타 정보(제목/길이/쇼츠·롱폼 구분/경고)
      video.mp4 완성된 MP4 (파일명은 대본의 output_name)
+     video.srt · video.ko.srt  영상과 함께 만든 자막(2026-12-13, `make_subtitles`).
+                경로·내용은 job.json의 meta(`srt_path` · `ko_srt_path` · `srt_text` · `ko_srt_text`)에 남는다.
  - 메모리(self._jobs)는 최신 값, job.json은 새로고침·서버 재기동 후 복구용 사본이다.
    진행률 콜백은 초당 여러 번 오므로 디스크 쓰기는 0.5초에 한 번만 하고,
    상태가 바뀌거나 끝나는 순간에는 반드시 쓴다.

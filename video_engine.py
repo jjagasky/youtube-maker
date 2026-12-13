@@ -1,6 +1,14 @@
 """
 영상 제작 엔진 (Streamlit 비의존) — v7
 ================================================================
+2026-12-13 추가: `.srt` 자막 파일 동시 생성 (`make_subtitles`, `subtitles.py`)
+ -  문장별 TTS 실측 시작·끝 시각(cues)을 영상 전체 타임라인으로 옮겨 대사와 1:1로 맞는
+   `.srt`를 만든다. `output_path`를 주면 같은 폴더에 `영상.srt`(원어)와, 가능하면
+   `영상.ko.srt`(한국어)를 함께 쓰고 경로를 `meta["srt_path"]`·`meta["ko_srt_path"]`에 남긴다.
+ - 한국어 자막: ① 장면의 `ko_narration`(ko_text · subtitle_ko)이 있으면 그 문장을 쓴다.
+   ② 대본이 영어면 Gemini(GEMINI_API_KEY, 모델 폴백)로 한 번에 번역한다. 키·API가 없거나
+   실패해도 멈추지 않고 원어 자막만 남기며 `meta["warnings"]`에 이유를 적는다.
+
 2026-12-13 추가: '내 이미지 + 스톡 영상 혼합 (AI 연상)' 모드
  - `mix_stock_with_images=True`(이미지 업로드 모드에서만) → Gemini가 장면 내용을 읽어 이미지를
    배치하고 **다음 장면을 연상한 짧은 영어 스톡 검색어**를 뽑는다.
@@ -81,6 +89,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 import image_matcher as im
+import subtitles as sub
 import video_timing as vt
 
 AUDIO_RATE = vt.AUDIO_RATE
@@ -1271,7 +1280,8 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                            meta: dict | None = None, output_path: str | None = None,
                            pexels_key: str = "", image_paths: list[str] | None = None,
                            auto_match_images: bool = True, gemini_key: str = "",
-                           mix_stock_with_images: bool = False) -> bytes:
+                           mix_stock_with_images: bool = False,
+                           make_subtitles: bool = True) -> bytes:
     """영상 한 편을 만든다.
 
     output_path를 주면 완성 파일을 그 경로로 복사하고 **빈 bytes**를 돌려준다
@@ -1286,6 +1296,10 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
     배치하고 **다음 장면을 연상한 영어 스톡 검색어**를 뽑으면, 한 장면 안에서 내 이미지 컷과
     연상된 스톡 영상 컷을 번갈아 섞는다. 키·검색 결과가 없으면 이미지/카드로 폴백하고
     그 사실을 meta["warnings"]에 남긴다(제작은 절대 멈추지 않는다).
+
+    make_subtitles=True(기본): 영상과 함께 `.srt` 자막을 만든다(원어는 항상, 한국어는
+    대본의 ko_narration 또는 Gemini 번역으로). output_path가 있으면 그 폴더에 파일로 쓰고,
+    없으면(메모리 반환) meta에 자막 내용만 담는다.
     """
     images = [str(p) for p in (image_paths or []) if p and os.path.exists(str(p))]
     use_images = bool(images)
@@ -1365,6 +1379,23 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
         total_seconds = total_frames / fps
         if abs(len(total_audio) / 2 / AUDIO_RATE - total_seconds) > 0.001:
             raise RuntimeError("오디오/비디오 길이 계산이 어긋났습니다.")
+
+        # ── 1-b) .srt 자막 파일: 문장별 실측 시각 그대로 + (가능하면) 한국어
+        #  파일은 렌더 뒤 output_path 옆에 쓰고, 여기서는 내용만 만든다(실패해도 영상은 계속).
+        subtitle_bundle: dict | None = None
+        if make_subtitles:
+            _progress(progress, 0.45, "자막 파일(.srt)을 만드는 중...")
+            try:
+                subtitle_bundle = sub.build_subtitle_bundle(
+                    cfg, scene_audio, fps,
+                    gemini_key=gemini_key,
+                    logger=lambda msg: _progress(progress, 0.455, msg),
+                )
+            except Exception as exc:  # noqa: BLE001 — 자막은 영상 제작을 막지 않는다
+                subtitle_bundle = None
+                warnings.append(f"자막 파일(.srt)을 만들지 못했습니다: {exc}")
+            if subtitle_bundle:
+                warnings.extend(subtitle_bundle.get("warnings") or [])
 
         # ── 2) 대사 자막 블록 · 클립 확보 ────────────────────────────────
         scene_frames = [sa["frames"] for sa in scene_audio]
@@ -1776,6 +1807,19 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 "subtitle_mode": "dialogue",
                 "subtitle_blocks": subtitle_count,
             })
+            if subtitle_bundle:
+                meta.update({
+                    "srt": True,
+                    "srt_language": subtitle_bundle.get("language"),
+                    "srt_cues": subtitle_bundle.get("cues"),
+                    "srt_text": subtitle_bundle.get("srt_text") or "",
+                    "ko_srt_text": subtitle_bundle.get("ko_srt_text") or "",
+                    "ko_srt_source": subtitle_bundle.get("ko_source"),
+                    "ko_srt_cues": subtitle_bundle.get("ko_cues"),
+                    "ko_srt_model": subtitle_bundle.get("ko_model"),
+                })
+            else:
+                meta["srt"] = False
             if use_images:
                 meta.update(image_info)
             else:
@@ -1784,6 +1828,22 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 meta["image_source"] = None
             if warnings:
                 meta["warnings"] = list(warnings)
+
+        # ── 6) .srt 자막 저장: 완성 MP4와 같은 폴더에 나란히 남긴다 ─────────
+        #  저장에 실패해도 영상은 그대로 내보내고, 이유만 경고로 남긴다.
+        if output_path and subtitle_bundle:
+            try:
+                srt_paths = sub.write_srt_files(str(Path(output_path).parent),
+                                                Path(output_path).stem, subtitle_bundle)
+            except OSError as exc:
+                srt_paths = {}
+                warnings.append(f"자막 파일을 저장하지 못했습니다: {exc}")
+                if meta is not None:
+                    meta["warnings"] = list(warnings)
+            if meta is not None and srt_paths:
+                meta.update(srt_paths)
+                meta["srt_name"] = os.path.basename(srt_paths.get("srt_path") or "")
+                meta["ko_srt_name"] = os.path.basename(srt_paths.get("ko_srt_path") or "")
 
         if output_path:
             dst = Path(output_path)
@@ -1799,11 +1859,13 @@ def build_video_sync(cfg: dict, pixabay_key: str = "", progress=None, overrides:
                      meta: dict | None = None, output_path: str | None = None,
                      pexels_key: str = "", image_paths: list[str] | None = None,
                      auto_match_images: bool = True, gemini_key: str = "",
-                     mix_stock_with_images: bool = False) -> bytes:
+                     mix_stock_with_images: bool = False,
+                     make_subtitles: bool = True) -> bytes:
     """build_video_bytes의 동기 버전(스레드에서 그대로 호출 가능)."""
     return asyncio.run(
         build_video_bytes(cfg, pixabay_key, progress=progress, overrides=overrides, meta=meta,
                           output_path=output_path, pexels_key=pexels_key, image_paths=image_paths,
                           auto_match_images=auto_match_images, gemini_key=gemini_key,
-                          mix_stock_with_images=mix_stock_with_images)
+                          mix_stock_with_images=mix_stock_with_images,
+                          make_subtitles=make_subtitles)
     )

@@ -9,6 +9,19 @@ Streamlit 웹앱 하나로 **9:16 쇼츠**와 **16:9 롱폼** 영상을 대본(J
 
 **자막은 장면이 아니라 실제 대사 문장마다** 그 문장이 말해지는 시각에 맞춰 갈아 끼웁니다(2026-12-12 개편). 화면 위쪽의 초록 배지·제목 띠와 `STEP 1 ·` 같은 씬 번호는 **기본으로 그리지 않습니다**(필요할 때만 체크박스로 켬).
 
+## 📝 자막 파일(.srt) 함께 받기 (2026-12-13)
+
+**📝 자막 파일(.srt) 함께 만들기 (한국어 번역 포함)** 체크박스가 기본 켜짐입니다. 영상을 만들면 MP4 옆에 유튜브 스튜디오에 바로 올릴 수 있는 `.srt`가 함께 생기고, 완성 카드에서 내려받습니다.
+
+- 시각은 문장별 TTS를 실제로 합성해 잰 시작·끝 시각을 그대로 옮긴다 → 화면 자막과 귀로 듣는 대사가 어긋나지 않는다(`00:00:01,050 --> 00:00:03,480`).
+- **한국어 자막**은 아래 순서로 만든다.
+  1. 대본 장면에 `ko_narration`(또는 `ko_text` · `subtitle_ko`)을 넣었으면 그 한국어 문장을 그 장면의 구간에 비례 배분한다(키 불필요). 문장이 큐 수보다 많으면 문장 단위로 묶고, 적으면 공백 단위로 나눈다.
+  2. 대본이 영어(`"language": "en"` 또는 영어 글자 감지)이고 한국어 문장이 없으면 `GEMINI_API_KEY`로 **문장 전체를 한 번에** 번역한다(차분한 해요체, 고유명사 유지, 개수·순서 보존).
+  3. 한국어 대본이면 원어 자막이 곧 한국어 자막이라 파일을 하나만 만든다.
+- 키가 없거나 Gemini가 실패·오류·개수 불일치 응답을 주면 **절대 멈추지 않고** 원어 자막만 남기며 완성 카드에 이유를 경고로 보여 준다.
+- 파일 이름은 영상과 짝을 맞춘다: `goblin.mp4` → `goblin.srt`(원어) · `goblin.ko.srt`(한국어). 다운로드 버튼은 `📝 한국어 자막 다운로드 (.srt)` · `📝 원어 자막 다운로드 (.srt)`.
+- 체크박스를 끄면 `make_subtitles=False`로 호출되어 `.srt`를 만들지 않는다.
+
 ## API 키 한 번만 저장하기 (매번 붙여넣지 않기)
 
 키를 코드에 넣을 필요 없이 **Streamlit Secrets**에 한 번만 저장해 두면 입력창이 비어 있어도 자동으로 씁니다.
@@ -94,12 +107,15 @@ Streamlit 웹앱 하나로 **9:16 쇼츠**와 **16:9 롱폼** 영상을 대본(J
   "scenes": [
     {"keyword": "stock market chart", "keywords": ["stock market chart"],
      "heading": "장면 제목", "narration": "읽을 문장입니다. 문장 단위로 끊어 합성합니다.",
-     "subtitle": "화면 자막\n둘째 줄"}
+     "subtitle": "화면 자막\n둘째 줄",
+     "ko_narration": "영어 나레이션의 한국어 문장(선택 — 넣으면 .srt 한국어 자막에 그대로 씁니다)"}
   ]
 }
 ```
 
 - `format`: `shorts` / `longform_720p` / `longform_1080p` (앱 상단 선택이 우선)
+- `language`: `ko` / `en` (선택) — 없으면 대사 글자로 판별한다. 영어 대본의 한국어 자막 번역 여부를 정할 때 쓴다.
+- `ko_narration` / `ko_text` / `subtitle_ko`: 장면별 한국어 문장(선택) — `.srt` 한국어 자막에 그 장면 구간으로 배분된다.
 - 예전 JSON의 `"mode": "longform"`(+`"resolution": "1080p"`)도 그대로 동작합니다.
 - `cut_min` / `cut_max` / `sentence_gap` / `fps`(24·25·30 등 24000과 나누어떨어지는 값) 를 JSON에서 직접 지정할 수 있습니다.
 
@@ -168,6 +184,7 @@ python3 tests/test_hybrid.py          # 혼합(AI 연상): 응답 파싱·폴백
 python3 tests/test_image_matcher.py   # 이미지 순서 맞춤: 썸네일·프롬프트·응답 파싱·모델 폴백·오류/타임아웃 시 안전 폴백
 python3 tests/test_image_render.py    # 내 이미지 E2E: Ken Burns 모션 + fade 전환 + 길이 일치(9:16·16:9·12장면)
 python3 tests/test_subtitles_and_image_groups.py  # 상단 배지·STEP 제거(기본 꺼짐) · 대사 문장 단위 자막 · 올린 이미지 전부 사용(4장면·12장)
+python3 tests/test_subtitles.py        # .srt 자막: 타임코드·한국어 배분·Gemini 번역/폴백·MP4 옆 저장·다운로드 버튼
 python3 tests/test_e2e_render.py      # 실제 ffmpeg E2E: 9:16 30초 + 16:9 4분40초(잘림 없음) + 1080p
 python3 tests/test_script_json.py     # 대본 JSON 관대한 파싱: 끝 쉼표·스마트 따옴표·코드블록·이스케이프 안 된 따옴표·줄 번호 안내
 ```
