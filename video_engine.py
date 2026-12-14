@@ -11,8 +11,9 @@
    서로 겹치지 않으므로 어느 순간에도 한 블록만 또렷하게 보인다.
  - 자막이 많은 롱폼(40~60블록)에서 ffmpeg 입력 수·filter_complex 길이·메모리(약 1.5GB)에
    걸리지 않도록 `OVERLAY_BATCH_BLOCKS`(14개) 단위로 타임라인을 나눠 얹고, 조각을 이어
-   붙인다(`plan_overlay_batches`). 자막 PNG 입력은 모두 `-threads 1`로 열어(디코더가 스레드
-   수만큼 프레임 버퍼를 잡지 않게) 메모리를 아끼고, 짧은 영상은 자막·음성을 한 번에 처리한다.
+   붙인다(`plan_overlay_batches`). 자막 PNG 입력은 `-framerate 1 -threads 1`로 열어
+   (프레임마다 PNG를 다시 디코딩하지 않게 · 디코더가 스레드 수만큼 버퍼를 잡지 않게)
+   메모리와 시간을 아끼고, 짧은 영상은 자막·음성을 한 번에 처리한다.
    xfade를 못 쓰거나 concat으로 폴백해도 같은 경로를 쓴다(자막이 빠지거나 중복되지 않음).
 
 2026-12-13 추가: `.srt` 자막 파일 동시 생성 (`make_subtitles`, `subtitles.py`)
@@ -1029,15 +1030,19 @@ def _overlay_chain(base_label: str, overlays, input_offset: int = 1) -> tuple[li
 
 
 def _overlay_inputs(overlays) -> list[str]:
-    """자막 PNG를 ffmpeg 입력으로 여는 인수(-loop 1 -i ...)를 만든다.
+    """자막 PNG를 ffmpeg 입력으로 여는 인수(-loop 1 -framerate 1 -i ...)를 만든다.
 
-    2026-12-14: 입력마다 `-threads 1`을 준다. PNG 디코더가 스레드 수만큼 프레임 버퍼
-    (1080×1920 RGBA ≈ 8MB)를 잡아서, 자막을 여러 장 동시에 열면 ffmpeg가
-    "Cannot allocate memory"로 죽었다(실측: 스레드 제한 없이 10장부터 실패, 1로 두면 16장까지 정상).
+    2026-12-14 두 가지가 필요했다.
+    - `-threads 1`: PNG 디코더가 스레드 수만큼 프레임 버퍼(1080×1920 RGBA ≈ 8MB)를 잡아,
+      자막을 여러 장 동시에 열면 ffmpeg가 "Cannot allocate memory"로 죽었다
+      (실측: 스레드 제한 없이 10장부터 실패, 1로 두면 16장까지 정상).
+    - `-framerate 1`: 이미지 입력이 출력 fps(30)마다 PNG를 다시 디코딩해 1분짜리 영상에서
+      자막 한 장을 1,800번 풀었다. 그림이 변하지 않는 자막은 초당 한 장만 읽어도 같으므로
+      1fps로 열어 렌더 시간을 크게 줄였다(짧은 쇼츠 26초 → 10초).
     """
     args: list[str] = []
     for path, _t0, _t1 in (overlays or []):
-        args += ["-loop", "1", "-threads", "1", "-i", str(path)]
+        args += ["-loop", "1", "-framerate", "1", "-threads", "1", "-i", str(path)]
     return args
 
 
