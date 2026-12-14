@@ -1,6 +1,20 @@
 """
 영상 제작 엔진 (Streamlit 비의존) — v7
 ================================================================
+2026-12-14 수정: 컷 전환(xfade) 구간에서 자막이 겹쳐 보이던 버그
+ - 원인: 클립마다 `clip_overlays`로 자막 PNG를 **먼저** 합성한 뒤 xfade(0.5초 디졸브)로
+   이어 붙였다. 디졸브되는 동안 앞 컷의 마지막 자막과 다음 컷의 첫 자막이 반투명하게
+   겹쳐 두 줄(두 블록)이 동시에 보였다(실제 영상 22.5초·51.8초 부근에서 확인).
+ - 수정: 전환이 있는 모드(내 이미지 · 이미지+스톡 혼합)는 ①클립을 **배경만**(Ken Burns /
+   스톡 클립) 렌더 → ②xfade로 배경만 이어 붙임 → ③이어 붙인 배경 위에 **전체 타임라인
+   기준** 자막·배너를 한 번만 얹고 오디오를 먹싱(`burn_overlays`). 자막은 프레임 구간이
+   서로 겹치지 않으므로 어느 순간에도 한 블록만 또렷하게 보인다.
+ - 자막이 많은 롱폼(40~60블록)에서 ffmpeg 입력 수·filter_complex 길이·메모리(약 1.5GB)에
+   걸리지 않도록 `OVERLAY_BATCH_BLOCKS`(14개) 단위로 타임라인을 나눠 얹고, 조각을 이어
+   붙인다(`plan_overlay_batches`). 자막 PNG 입력은 모두 `-threads 1`로 열어(디코더가 스레드
+   수만큼 프레임 버퍼를 잡지 않게) 메모리를 아끼고, 짧은 영상은 자막·음성을 한 번에 처리한다.
+   xfade를 못 쓰거나 concat으로 폴백해도 같은 경로를 쓴다(자막이 빠지거나 중복되지 않음).
+
 2026-12-13 추가: `.srt` 자막 파일 동시 생성 (`make_subtitles`, `subtitles.py`)
  -  문장별 TTS 실측 시작·끝 시각(cues)을 영상 전체 타임라인으로 옮겨 대사와 1:1로 맞는
    `.srt`를 만든다. `output_path`를 주면 같은 폴더에 `영상.srt`(원어)와, 가능하면
@@ -192,6 +206,10 @@ XFADE_SECONDS = 0.5          # 장면 사이 크로스페이드 길이
 XFADE_TRANSITION = "fade"    # xfade 전환 종류(fade = dissolve 느낌)
 XFADE_MAX_INPUTS = 6         # 한 ffmpeg 실행에 동시에 여는 클립 수(메모리 보호)
 IMAGE_CUT_MIN_SECONDS = 0.8  # 이미지 컷 하나의 최소 길이(너무 잘게 쪼개지 않게)
+# 한 번의 ffmpeg 실행에 동시에 여는 자막 PNG 수. 1080×1920 RGBA 한 장이 약 8MB라
+# 40~60블록을 한 filter_complex에 넣으면 메모리(약 1.5GB)·필터 길이 한계에 걸린다.
+# 타임라인을 이 개수 단위로 잘라 얹고 이어 붙인다(자막은 블록 경계에서만 끊는다).
+OVERLAY_BATCH_BLOCKS = 14
 
 # ── 자막(대사) ──────────────────────────────────────────────────────────
 # 2026-12-12: 자막은 '장면당 한 번'이 아니라 '실제 대사 문장마다' 갈아 끼운다.
@@ -444,6 +462,57 @@ def cue_windows(blocks: list[dict], start_frame: int, frames: int,
             continue
         wins.append((i, (a - start_frame) / float(fps), (z - start_frame) / float(fps)))
     return wins
+
+
+def global_subtitle_blocks(subtitle_blocks, scene_frames, png_for=None) -> list[dict]:
+    """씬별 자막 블록 → **영상 전체 타임라인** 기준 블록 목록(프레임).
+
+    2026-12-14: 자막을 컷(클립)마다 따로 얹으면 xfade 디졸브 동안 앞뒤 자막이 겹친다.
+    이어 붙인 배경 영상 위에 한 번에 얹으려면 씬 기준 시각을 영상 기준으로 옮겨야 한다.
+    `png_for(씬 번호, 블록 번호)`가 주어지면 그 블록의 자막 PNG 경로를 `png`에 담는다.
+    """
+    out: list[dict] = []
+    offset = 0
+    for i, blocks in enumerate(subtitle_blocks or []):
+        frames = int(scene_frames[i]) if i < len(scene_frames or []) else 0
+        for j, b in enumerate(blocks or []):
+            entry = {
+                "text": str(b.get("text") or ""),
+                "start": offset + int(b.get("start", 0)),
+                "end": offset + int(b.get("end", 0)),
+                "scene": i,
+                "block": j,
+            }
+            if png_for is not None:
+                entry["png"] = png_for(i, j)
+            out.append(entry)
+        offset += frames
+    return out
+
+
+def plan_overlay_batches(blocks: list[dict], max_blocks: int = OVERLAY_BATCH_BLOCKS) -> list[dict]:
+    """전체 타임라인 자막 블록 → ffmpeg 한 번에 얹을 배치 목록(메모리 보호).
+
+    반환: [{"start": 시작프레임, "end": 끝프레임, "blocks": [블록, ...]}, ...]
+    배치는 **자막 블록 경계에서만** 끊으므로 한 블록이 두 배치에 걸치지 않는다
+    (한 프레임에 자막 두 장이 동시에 켜지는 일이 구조적으로 생기지 않는다).
+    """
+    items = [b for b in (blocks or [])
+             if int(b.get("end", 0)) > int(b.get("start", 0))]
+    if not items:
+        return []
+    items = sorted(items, key=lambda b: int(b.get("start", 0)))
+    size = max(1, int(max_blocks))
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+    for b in items:
+        current.append(b)
+        if len(current) >= size:
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    return [{"start": int(g[0]["start"]), "end": int(g[-1]["end"]), "blocks": g} for g in groups]
 
 
 def plan_image_cuts(scene_frames: int, n_cuts: int, cue_starts: list[int] | None = None,
@@ -960,10 +1029,15 @@ def _overlay_chain(base_label: str, overlays, input_offset: int = 1) -> tuple[li
 
 
 def _overlay_inputs(overlays) -> list[str]:
-    """자막 PNG를 ffmpeg 입력으로 여는 인수(-loop 1 -i ...)를 만든다."""
+    """자막 PNG를 ffmpeg 입력으로 여는 인수(-loop 1 -i ...)를 만든다.
+
+    2026-12-14: 입력마다 `-threads 1`을 준다. PNG 디코더가 스레드 수만큼 프레임 버퍼
+    (1080×1920 RGBA ≈ 8MB)를 잡아서, 자막을 여러 장 동시에 열면 ffmpeg가
+    "Cannot allocate memory"로 죽었다(실측: 스레드 제한 없이 10장부터 실패, 1로 두면 16장까지 정상).
+    """
     args: list[str] = []
     for path, _t0, _t1 in (overlays or []):
-        args += ["-loop", "1", "-i", str(path)]
+        args += ["-loop", "1", "-threads", "1", "-i", str(path)]
     return args
 
 
@@ -1183,6 +1257,173 @@ def assemble_xfade(clip_paths, clip_frames, audio_wav, fps, out_path, crf=20, pr
                               max_inputs=max_inputs, workdir=base_dir, level=level + 1)
 
     return _xfade_pass(paths, frames, audio_wav, out_path, fps, Df, crf, preset)
+
+
+# ── 배경 영상 이어 붙이기 · 자막 한 번 얹기 ──────────────────────────────
+# 2026-12-14: xfade/concat 전환이 있는 모드의 새 합성 순서
+#   ①클립은 배경만 렌더  ②배경만 이어 붙임  ③전체 타임라인 자막·배너를 한 번만 얹음
+# 이렇게 해야 디졸브되는 0.5초 동안 자막이 두 개 겹치지 않는다.
+
+def _concat_list_file(paths, path: str) -> str:
+    with open(path, "w", encoding="utf-8") as f:
+        for cp in paths:
+            f.write(f"file '{Path(cp).as_posix()}'\n")
+    return path
+
+
+def remove_quietly(paths) -> None:
+    """중간 파일 정리 — 실패해도 제작을 막지 않는다(남은 파일은 임시 폴더와 함께 지워진다).
+
+    2026-12-14: 합성 단계가 늘어나면서 /tmp에 동시에 놓이는 영상이 많아졌다.
+    배경을 이어 붙인 뒤에는 클립을, 자막을 얹은 뒤에는 배경을 지워 공간을 되돌린다.
+    """
+    for path in paths or []:
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def concat_video_only(paths, out_path: str, fps: int, frames: int,
+                      crf=20, preset="veryfast") -> str:
+    """무음 영상 클립들을 이어 붙여 배경 영상 하나를 만든다(자막은 나중에 한 번에 얹는다)."""
+    list_txt = _concat_list_file(paths, str(Path(out_path).with_suffix(".txt")))
+    _run([
+        ffmpeg_exe(), "-y",
+        "-f", "concat", "-safe", "0", "-i", list_txt,
+        "-map", "0:v:0", "-an",
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+        "-pix_fmt", "yuv420p", "-r", str(fps),
+        "-frames:v", str(max(1, int(frames))),
+        out_path,
+    ])
+    return out_path
+
+
+def concat_with_audio(paths, audio_wav: str, out_path: str, fps: int,
+                      crf=20, preset="veryfast") -> str:
+    """클립들을 이어 붙이며 음성을 한 번만 먹싱한다(스톡 모드·단순 컷 합성용)."""
+    list_txt = _concat_list_file(paths, str(Path(out_path).with_suffix(".txt")))
+    _run([
+        ffmpeg_exe(), "-y",
+        "-f", "concat", "-safe", "0", "-i", list_txt,
+        "-i", audio_wav,
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+        "-pix_fmt", "yuv420p", "-r", str(fps),
+        "-c:a", "aac", "-b:a", "160k", "-ar", str(AUDIO_RATE), "-ac", "1",
+        "-movflags", "+faststart",
+        out_path,
+    ])
+    return out_path
+
+
+def mux_audio(video_path: str, audio_wav: str, out_path: str,
+              copy_video: bool = True, crf=20, preset="veryfast", fps: int = DEFAULT_FPS) -> str:
+    """이미 만든 영상에 음성만 입힌다(화면은 건드리지 않는다 — 빠르고 화질 손실 없음)."""
+    cmd = [ffmpeg_exe(), "-y", "-i", video_path, "-i", audio_wav,
+           "-map", "0:v:0", "-map", "1:a:0"]
+    if copy_video:
+        cmd += ["-c:v", "copy"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                "-pix_fmt", "yuv420p", "-r", str(fps)]
+    cmd += ["-c:a", "aac", "-b:a", "160k", "-ar", str(AUDIO_RATE), "-ac", "1",
+            "-movflags", "+faststart", "-shortest", out_path]
+    _run(cmd)
+    return out_path
+
+
+def burn_overlays(video_path: str, audio_wav: str, blocks, banner_png, W, H, fps,
+                  out_path: str, total_frames: int, crf=20, preset="veryfast",
+                  batch_blocks: int = OVERLAY_BATCH_BLOCKS, workdir: str | None = None) -> str:
+    """이어 붙인 배경 영상 위에 자막·배너를 **전체 타임라인 기준으로 한 번만** 얹고 음성을 먹싱한다.
+
+    blocks: `global_subtitle_blocks`가 만든 [{"text","start","end","png"}] — 영상 기준 프레임.
+    자막이 많은 롱폼은 `OVERLAY_BATCH_BLOCKS` 단위로 타임라인을 나눠 처리한다.
+    배치는 자막 블록 경계에서만 끊기므로 한 프레임에 자막이 둘 켜지지 않는다.
+    """
+    total_frames = max(1, int(total_frames))
+    base_dir = workdir or os.path.dirname(out_path) or "."
+    items = [b for b in (blocks or []) if b.get("png") and int(b.get("end", 0)) > int(b.get("start", 0))]
+    batches = plan_overlay_batches(items, batch_blocks)
+    if not batches and not banner_png:
+        # 자막도 배너도 없으면 화면은 그대로 두고 음성만 입힌다.
+        return mux_audio(video_path, audio_wav, out_path, copy_video=True)
+    if not batches:
+        batches = [{"start": 0, "end": total_frames, "blocks": []}]
+    # 첫 배치와 마지막 배치는 타임라인 끝까지 덮어(배너·무자막 구간도 빠지지 않게).
+    batches[0]["start"] = 0
+    batches[-1]["end"] = total_frames
+    single = len(batches) == 1      # 짧은 영상(대부분): 자막·음성을 한 번에 처리
+
+    parts: list[str] = []
+    for i, batch in enumerate(batches):
+        start, end = int(batch["start"]), int(batch["end"])
+        layers: list[tuple] = []
+        if banner_png:
+            layers.append((banner_png, 0.0, None))
+        for b in batch["blocks"]:
+            t0 = max(0, int(b["start"]) - start) / float(fps)
+            t1 = max(t0 + 1.0 / fps, (int(b["end"]) - start) / float(fps))
+            layers.append((b["png"], t0, t1))
+        base = (f"[0:v]trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,"
+                f"setsar=1[base]")
+        # 한 번에 끝내는 경우엔 음성 입력(1)이 PNG보다 먼저 열린다.
+        offset = 2 if single else 1
+        chains, label = _overlay_chain("base", layers, offset)
+        part = out_path if single else os.path.join(base_dir, f"ov_part_{i:02d}.mp4")
+        cmd = [ffmpeg_exe(), "-y", "-i", video_path]
+        if single:
+            cmd += ["-i", audio_wav]
+        cmd += [*_overlay_inputs(layers),
+                "-filter_complex", ";".join([base] + chains), "-map", f"[{label}]",
+                "-frames:v", str(max(1, end - start)),
+                "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                "-pix_fmt", "yuv420p", "-r", str(fps),
+                "-video_track_timescale", str(fps * 512)]
+        if single:
+            cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k",
+                    "-ar", str(AUDIO_RATE), "-ac", "1", "-movflags", "+faststart"]
+        else:
+            cmd += ["-an"]
+        _run(cmd + [part])
+        if not single:
+            parts.append(part)
+
+    if single:
+        return out_path
+
+    # 조각들을 이어 붙인다. 화면을 다시 인코딩하지 않고(복사) 붙여 보고,
+    # 길이가 어긋나면 그때만 한 번 더 인코딩해 프레임 단위로 맞춘다.
+    list_txt = _concat_list_file(parts, os.path.join(base_dir, "ov_parts.txt"))
+    expected = total_frames / float(fps)
+    try:
+        _run([
+            ffmpeg_exe(), "-y",
+            "-f", "concat", "-safe", "0", "-i", list_txt, "-i", audio_wav,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "160k", "-ar", str(AUDIO_RATE), "-ac", "1",
+            "-movflags", "+faststart", "-shortest",
+            out_path,
+        ])
+        if abs(probe_video(out_path)["duration"] - expected) <= 0.2:
+            return out_path
+    except RuntimeError:
+        pass
+    _run([
+        ffmpeg_exe(), "-y",
+        "-f", "concat", "-safe", "0", "-i", list_txt, "-i", audio_wav,
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+        "-pix_fmt", "yuv420p", "-r", str(fps), "-frames:v", str(total_frames),
+        "-c:a", "aac", "-b:a", "160k", "-ar", str(AUDIO_RATE), "-ac", "1",
+        "-movflags", "+faststart",
+        out_path,
+    ])
+    return out_path
 
 
 # ── 옵션 해석 ───────────────────────────────────────────────────────────
@@ -1691,37 +1932,39 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 clip_frames = vt.plan_xfade(cut_frames, overlap)[0] if use_xfade else list(cut_frames)
 
                 def render_hybrid_clips(frames_list, tag, note=""):
+                    # 2026-12-14: 클립에는 자막·배너를 **얹지 않는다**(배경만).
+                    # 자막은 xfade로 이어 붙인 배경 위에 전체 타임라인 기준으로 한 번만 얹는다.
+                    # → 디졸브되는 0.5초 동안 앞뒤 자막이 겹쳐 보이지 않는다.
                     paths: list[str] = []
                     for j, seg in enumerate(hybrid_segments):
                         idx = seg["scene"]
-                        layers = clip_overlays(idx, seg["start"], seg["frames"], frames_list[j])
                         seg_path = os.path.join(tmpdir, f"hyb_{tag}_{j}.mp4")
                         kind = seg["kind"]
                         if kind == "image":
                             imgs = scene_images[idx]
                             motion = IMAGE_MOTIONS[j % len(IMAGE_MOTIONS)]
                             render_image_segment(
-                                imgs[seg["image"] % len(imgs)], layers, frames_list[j], W, H, fps,
+                                imgs[seg["image"] % len(imgs)], [], frames_list[j], W, H, fps,
                                 seg_path, motion=motion, crf=opts["crf"], preset=opts["preset"],
                             )
                             what = f"{motion} · 내 이미지"
                         elif kind == "stock":
                             clip = seg["clip"]
                             render_segment(
-                                clip["path"], clip["duration"], layers, frames_list[j], W, H, fps,
+                                clip["path"], clip["duration"], [], frames_list[j], W, H, fps,
                                 seg_path, crf=opts["crf"], preset=opts["preset"],
                             )
                             what = "연상 스톡 영상"
                         else:
                             render_segment(
-                                None, 0.0, layers, frames_list[j], W, H, fps, seg_path,
+                                None, 0.0, [], frames_list[j], W, H, fps, seg_path,
                                 crf=opts["crf"], preset=opts["preset"], base_image=get_card_png(),
                             )
                             what = "카드 배경"
                         paths.append(seg_path)
                         _progress(
                             progress,
-                            0.50 + (0.96 - 0.50) * len(paths) / max(len(hybrid_segments), 1),
+                            0.50 + (0.90 - 0.50) * len(paths) / max(len(hybrid_segments), 1),
                             f"장면 {idx + 1}/{total} 컷 {seg['cut'] + 1} · {what} 렌더링...{note}",
                         )
                     return paths
@@ -1762,20 +2005,20 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
                 clip_frames = vt.plan_xfade(cut_frames, overlap)[0] if use_xfade else list(cut_frames)
 
                 def render_image_clips(frames_list, tag, note=""):
+                    # 2026-12-14: 클립은 배경(Ken Burns)만 렌더한다 — 자막은 나중에 한 번만.
                     paths: list[str] = []
                     for j, (idx, start, content, k) in enumerate(image_cuts):
                         imgs = scene_images[idx]
-                        layers = clip_overlays(idx, start, content, frames_list[j])
                         seg_path = os.path.join(tmpdir, f"img_{tag}_{j}.mp4")
                         motion = IMAGE_MOTIONS[j % len(IMAGE_MOTIONS)]
                         render_image_segment(
-                            imgs[k % len(imgs)], layers, frames_list[j], W, H, fps, seg_path,
+                            imgs[k % len(imgs)], [], frames_list[j], W, H, fps, seg_path,
                             motion=motion, crf=opts["crf"], preset=opts["preset"],
                         )
                         paths.append(seg_path)
                         _progress(
                             progress,
-                            0.50 + (0.96 - 0.50) * len(paths) / max(len(image_cuts), 1),
+                            0.50 + (0.90 - 0.50) * len(paths) / max(len(image_cuts), 1),
                             f"장면 {idx + 1}/{total} 컷 {k + 1}/{len(imgs)} · {motion} 렌더링...{note}",
                         )
                     return paths
@@ -1841,42 +2084,48 @@ async def build_video_bytes(cfg: dict, pixabay_key: str = "", progress=None, ove
             if not image_info.get("hybrid_mode"):
                 image_info["scene_cuts"] = [len(g) for g in scene_images]
 
-        # ── 4) 합성: 30fps CFR로 한 번 더 정규화 + 음성 한 번만 먹싱 ──
+        # ── 4) 합성 ──
+        # 2026-12-14: 내 이미지·혼합 모드는 ①배경만 이어 붙이고 ②자막·배너를 전체 타임라인
+        # 기준으로 한 번만 얹는다. 클립마다 자막을 먼저 합성하면 xfade 디졸브되는 0.5초 동안
+        # 앞 컷과 다음 컷의 자막이 반투명하게 겹쳐 두 블록이 동시에 보였다.
         final_out = os.path.join(tmpdir, "final.mp4")
-        if use_images and use_xfade:
-            _progress(progress, 0.96, "컷 전환(fade)으로 이어 붙이는 중...")
-            try:
-                assemble_xfade(segment_paths, clip_frames, audio_wav, fps, final_out,
-                               crf=opts["crf"], preset=opts["preset"], overlap_frames=overlap,
-                               workdir=tmpdir)
-            except RuntimeError as exc:
-                # 이 ffmpeg이 xfade를 지원하지 않으면 겹침 없는 클립으로 다시 그려 컷으로 잇는다.
-                warnings.append(f"컷 전환을 부드럽게 잇지 못해 컷으로 이어 붙였습니다. ({exc})")
-                _progress(progress, 0.94, "전환 대신 컷으로 다시 렌더링하는 중...")
-                clip_frames = list(cut_frames)
-                segment_paths = rerender_clips(clip_frames, "cut", note=" (컷 전환)")
-                use_xfade = False
-                image_info["transitions"] = 0
-                image_info["transition"] = None
+        if use_images:
+            bg_video = os.path.join(tmpdir, "bg.mp4")
+            if use_xfade:
+                _progress(progress, 0.93, "컷 전환(fade)으로 배경을 이어 붙이는 중...")
+                try:
+                    assemble_xfade(segment_paths, clip_frames, None, fps, bg_video,
+                                   crf=opts["crf"], preset=opts["preset"], overlap_frames=overlap,
+                                   workdir=tmpdir)
+                except RuntimeError as exc:
+                    # 이 ffmpeg이 xfade를 지원하지 않으면 겹침 없는 클립으로 다시 그려 컷으로 잇는다.
+                    warnings.append(f"컷 전환을 부드럽게 잇지 못해 컷으로 이어 붙였습니다. ({exc})")
+                    _progress(progress, 0.94, "전환 대신 컷으로 다시 렌더링하는 중...")
+                    clip_frames = list(cut_frames)
+                    segment_paths = rerender_clips(clip_frames, "cut", note=" (컷 전환)")
+                    use_xfade = False
+                    image_info["transitions"] = 0
+                    image_info["transition"] = None
+            if not use_xfade:
+                _progress(progress, 0.93, "배경 컷을 이어 붙이는 중...")
+                concat_video_only(segment_paths, bg_video, fps, total_frames,
+                                  crf=opts["crf"], preset=opts["preset"])
+            # 배경이 완성됐으면 클립은 더 필요 없다(공간·메모리 회수).
+            remove_quietly(segment_paths)
 
-        if not (use_images and use_xfade):
+            # 4-b) 자막·배너를 영상 전체 타임라인 기준으로 한 번에 얹고 음성을 먹싱한다.
+            _progress(progress, 0.95, "자막을 영상 위에 한 번에 얹는 중...")
+            overlay_blocks = global_subtitle_blocks(subtitle_blocks, scene_frames,
+                                                   lambda si, bi: subtitle_png(si, bi))
+            burn_overlays(bg_video, audio_wav, overlay_blocks, banner_png, W, H, fps,
+                          final_out, total_frames=total_frames,
+                          crf=opts["crf"], preset=opts["preset"], workdir=tmpdir)
+            remove_quietly([bg_video])
+            image_info["overlay_mode"] = "after_assembly"
+        else:
             _progress(progress, 0.96, "최종 합성 중 (30fps · 오디오 동기화)...")
-            list_txt = os.path.join(tmpdir, "concat.txt")
-            with open(list_txt, "w", encoding="utf-8") as f:
-                for cp in segment_paths:
-                    f.write(f"file '{Path(cp).as_posix()}'\n")
-
-            _run([
-                ffmpeg_exe(), "-y",
-                "-f", "concat", "-safe", "0", "-i", list_txt,
-                "-i", audio_wav,
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "libx264", "-preset", opts["preset"], "-crf", str(opts["crf"]),
-                "-pix_fmt", "yuv420p", "-r", str(fps),
-                "-c:a", "aac", "-b:a", "160k", "-ar", str(AUDIO_RATE), "-ac", "1",
-                "-movflags", "+faststart",
-                final_out,
-            ])
+            concat_with_audio(segment_paths, audio_wav, final_out, fps,
+                              crf=opts["crf"], preset=opts["preset"])
         _progress(progress, 1.0, "완성되었습니다!")
 
         # ── 5) 결과 검증: 길이가 잘렸거나 해상도가 달라졌으면 조용히 넘어가지 않는다 ──
