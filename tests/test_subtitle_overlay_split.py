@@ -33,7 +33,12 @@ import video_timing as vt  # noqa: E402
 FPS = 30
 XF = int(round(ve.XFADE_SECONDS * FPS))
 GRAY = (128, 128, 128)
-BAND = (1080, 200, 0, 1540)      # 쇼츠 1080×1920 자막 띠(한 줄 자막이 들어오는 영역)
+# 쇼츠 1080×1920 자막 띠 — 실제 자막이 놓이는 영역을 `subtitle_layout`에서 직접 계산한다.
+# (2026-12-16: 하단 UI를 피해 자막을 올리면서 고정 좌표(1540~1740)가 비었다.)
+_L = ve.subtitle_layout("shorts", 1080, 1920)
+BAND_TOP = max(0, 1920 - _L["bottom"] - _L["line"] * ve.SUBTITLE_MAX_LINES - _L["pad_y"] - 10)
+BAND_H = _L["line"] * ve.SUBTITLE_MAX_LINES + 2 * _L["pad_y"] + 20
+BAND = (1080, min(BAND_H, 1920 - BAND_TOP), 0, BAND_TOP)
 
 
 # ── 도우미 ──────────────────────────────────────────────────────────────

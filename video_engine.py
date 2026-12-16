@@ -291,18 +291,26 @@ def subtitle_layout(mode: str, width: int, height: int) -> dict:
     """자막 글자 크기·줄 간격·좌우 여백·안전 여백(px)을 프레임 높이에 비례해 계산한다.
 
     기준: 쇼츠는 높이 1920, 롱폼은 높이 1080에서 아래 값을 쓰고, 다른 해상도에서는
-    같은 비율로 줄인다. `bottom`은 화면 아래에서 자막 블록 바닥까지의 거리로,
-    쇼츠는 하단 UI(약 220px)와 겹치지 않게 232px를 둔다.
+    같은 비율로 줄인다. `bottom`은 화면 아래에서 자막 블록 바닥까지의 거리다.
+
+    쇼츠(9:16)는 유튜브 쇼츠 플레이어 UI를 피한다:
+    - 하단: 제목·채널·`공개`·`동영상 공유` 버튼이 화면 아래 약 30%를 덮으므로
+      자막 바닥을 600px(1920 기준, 약 31%) 띄운다. 예전 232px는 제목·배지와 정면으로 겹쳤다.
+    - 우측: 좋아요·댓글·공유·리믹스 아이콘이 오른쪽 약 240px를 차지하므로 `margin_r`을
+      240px로 두고, 좌측은 100px. 자막 블록은 두 여백 사이(중심 470px)에 놓는다.
+      (폰에서 9:16이 화면을 꽉 채우며 좌우가 조금 잘리므로 좌측도 100px 이상 둔다.)
+    롱폼(16:9)은 플레이어 UI가 영상 위에 겹치지 않으므로 기존 하단 위치를 그대로 둔다.
     """
     if mode == "shorts":
-        base = {"font": 58, "line": 80, "margin_x": 96, "bottom": 232,
-                "pad_x": 30, "pad_y": 14, "stroke": 3}
+        base = {"font": 58, "line": 80, "margin_l": 100, "margin_r": 240,
+                "bottom": 600, "pad_x": 30, "pad_y": 14, "stroke": 3}
     else:
-        base = {"font": 54, "line": 76, "margin_x": 110, "bottom": 44,
-                "pad_x": 26, "pad_y": 12, "stroke": 3}
+        base = {"font": 54, "line": 76, "margin_l": 110, "margin_r": 110,
+                "bottom": 44, "pad_x": 26, "pad_y": 12, "stroke": 3}
     s = float(height) / (1920.0 if mode == "shorts" else 1080.0)
     out = {k: max(1, int(round(v * s))) for k, v in base.items()}
-    out["max_width"] = max(160, int(width) - 2 * out["margin_x"])
+    out["max_width"] = max(160, int(width) - out["margin_l"] - out["margin_r"])
+    out["center_x"] = out["margin_l"] + out["max_width"] // 2
     out["width"], out["height"] = int(width), int(height)
     out["radius"] = max(2, int(round(16 * s)))
     return out
@@ -364,6 +372,7 @@ def render_subtitle_png(mode: str, text: str, save_path, width: int | None = Non
 
     상단 배지·제목·STEP 라벨은 그리지 않는다. 글자마다 얇은 검은 테두리와
     글자 폭에 딱 맞는 반투명 받침을 넣어 어떤 사진 위에서도 읽히게 한다.
+    위치는 `subtitle_layout`이 정한 안전 영역(쇼츠는 하단 UI·우측 아이콘을 피한 자리)을 쓴다.
     """
     W, H = overlay_size(mode, width, height)
     lay = subtitle_layout(mode, W, H)
@@ -379,16 +388,19 @@ def render_subtitle_png(mode: str, text: str, save_path, width: int | None = Non
         bbox = draw.textbbox((0, 0), line, font=font, stroke_width=lay["stroke"])
         widths.append((bbox[2] - bbox[0], bbox[3] - bbox[1]))
     block_w = max(w for w, _h in widths) if widths else 0
+    center_x = lay["center_x"]
     block_top = H - lay["bottom"] - lay["line"] * len(lines)
     block_bottom = H - lay["bottom"]
+    # 받침은 안전 영역(좌우 여백) 안에 두고, 긴 한 단어라도 프레임을 넘지 않게 자른다.
+    box_l = max(lay["margin_l"], center_x - block_w // 2 - lay["pad_x"])
+    box_r = min(W - lay["margin_r"], center_x + block_w // 2 + lay["pad_x"])
     draw.rounded_rectangle(
-        [(W - block_w) // 2 - lay["pad_x"], block_top - lay["pad_y"],
-         (W + block_w) // 2 + lay["pad_x"], block_bottom + lay["pad_y"]],
+        [box_l, block_top - lay["pad_y"], box_r, block_bottom + lay["pad_y"]],
         radius=lay["radius"], fill=(8, 12, 22, 138),
     )
     for i, line in enumerate(lines):
         center_y = block_top + lay["line"] * i + lay["line"] // 2
-        draw.text((W // 2, center_y), line, font=font, anchor="mm",
+        draw.text((center_x, center_y), line, font=font, anchor="mm",
                   fill=(253, 224, 71, 255), stroke_width=lay["stroke"], stroke_fill=(10, 12, 20, 235))
     img.save(save_path)
     return save_path
@@ -684,11 +696,13 @@ def render_overlay_png(mode, channel_name, title, heading, subtitle, scene_idx, 
             draw.text((W // 2, px(1345 if photo else 1250)), heading, font=f_head,
                       fill=(52, 211, 153, 255), anchor="mm")
         if show_subtitle and subtitle:
-            sub_lines = wrap_text(draw, subtitle, f_sub, W - px(160))
-            sy = px(1425 if photo else 1360)
+            # 예전 카드 경로(쇼츠 모드에서 show_subtitle=True)도 실제 자막과 같은 안전 영역을 쓴다.
+            lay = subtitle_layout("shorts", W, H)
+            sub_lines = wrap_text(draw, subtitle, f_sub, lay["max_width"])
+            sy = H - lay["bottom"] - lay["line"] * (len(sub_lines) - 1) - lay["line"] // 2
             for sl in sub_lines:
-                draw.text((W // 2, sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
-                sy += px(74)
+                draw.text((lay["center_x"], sy), sl, font=f_sub, fill=(253, 224, 71, 255), anchor="mm")
+                sy += lay["line"]
     else:
         # ── 16:9 가로 레이아웃 ──
         if not transparent and (show_heading or show_subtitle):

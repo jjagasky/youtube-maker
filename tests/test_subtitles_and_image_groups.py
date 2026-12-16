@@ -198,7 +198,12 @@ def test_long_sentence_splits_into_phrase_blocks_that_keep_all_words():
 
 def test_subtitle_png_stays_inside_safe_area_and_wraps():
     with tempfile.TemporaryDirectory() as tmp:
-        for mode, w, h, safe_bottom in (("shorts", 1080, 1920, 200), ("longform", 1280, 720, 20)):
+        # shorts: 유튜브 쇼츠 하단 UI(제목·채널·`동영상 공유`)는 화면 아래 약 30%를 덮고,
+        #         우측 좋아요·댓글·공유 아이콘은 오른쪽 약 240px를 차지한다.
+        #         좌측은 폰에서 9:16이 화면을 꽉 채우며 잘리는 영역(약 27px)도 피한다.
+        cases = (("shorts", 1080, 1920, 560, 60, 220),
+                 ("longform", 1280, 720, 20, 20, 20))
+        for mode, w, h, safe_bottom, safe_left, safe_right in cases:
             out = os.path.join(tmp, f"sub_{mode}.png")
             text = "배가 불러도 디저트가 들어가는 건 위장이 아니라 뇌의 착각입니다. 정말 그럴까요?"
             ve.render_subtitle_png(mode, text, out, w, h)
@@ -207,10 +212,42 @@ def test_subtitle_png_stays_inside_safe_area_and_wraps():
             bbox = img.getbbox()
             assert bbox is not None, "자막이 그려지지 않았습니다"
             x0, y0, x1, y1 = bbox
-            assert x0 >= 20 and x1 <= w - 20, f"{mode}: 좌우 여백을 넘었습니다 {bbox}"
+            assert x0 >= safe_left, f"{mode}: 좌측 여백을 넘었습니다 {bbox}"
+            assert x1 <= w - safe_right, f"{mode}: 우측 아이콘 영역을 침범했습니다 {bbox}"
             assert y1 <= h - safe_bottom, f"{mode}: 하단 UI 영역을 침범했습니다 {bbox}"
             assert y0 < h - safe_bottom
             assert count_color(img, SUBTITLE_YELLOW, tol=12) > 200, "자막 글자가 없습니다"
+
+
+def test_shorts_subtitle_sits_above_youtube_ui_and_left_of_icons():
+    """쇼츠 자막은 하단 UI(아래 약 30%) 위·우측 아이콘 왼쪽에 놓인다 — 2026-12-16 수정.
+
+    화면 캡처에서 실제로 겹쳤던 자리: 제목 2줄·`@채널`·`공개`·`동영상 공유` 버튼이
+    프레임 아래 1370px부터 올라오고, 우측 아이콘 열은 x 865~950을 쓴다.
+    """
+    lay = ve.subtitle_layout("shorts", 1080, 1920)
+    assert lay["bottom"] >= 580, f"하단 여백이 부족합니다: {lay['bottom']}"
+    assert lay["margin_r"] >= 200, f"우측 여백이 부족합니다: {lay['margin_r']}"
+    assert lay["margin_l"] >= 90, f"좌측 여백이 부족합니다: {lay['margin_l']}"
+    block_bottom = 1920 - lay["bottom"] - lay["pad_y"]
+    assert block_bottom <= 1310, f"자막 바닥이 하단 UI 위로 충분히 올라오지 않았습니다: {block_bottom}"
+    assert lay["center_x"] + lay["max_width"] // 2 <= 1080 - 220, "자막이 우측 아이콘 쪽으로 갑니다"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 가장 긴 경우(3줄)로 그려 실제 픽셀이 안전 영역 안에 있는지 본다.
+        out = os.path.join(tmp, "three_lines.png")
+        text = "낮에는 멀쩡하다가도 밤에 자려고 누우면, 왜 하필 몇 년 전 일들이 떠오를까요?"
+        ve.render_subtitle_png("shorts", text, out, 1080, 1920)
+        img = alpha_pixels(out)
+        x0, y0, x1, y1 = img.getbbox()
+        assert y1 <= 1350, f"유튜브 하단 UI와 겹칩니다: {img.getbbox()}"
+        assert x1 <= 1080 - 220, f"우측 아이콘과 겹칩니다: {img.getbbox()}"
+        assert x0 >= 60, f"좌측이 잘리는 영역으로 갑니다: {img.getbbox()}"
+
+    # 롱폼(16:9)은 플레이어 UI가 겹치지 않으므로 기존 하단 위치를 그대로 둔다.
+    long = ve.subtitle_layout("longform", 1920, 1080)
+    assert long["bottom"] == 44, long["bottom"]
+    assert long["margin_l"] == long["margin_r"] == 110, (long["margin_l"], long["margin_r"])
 
 
 def test_cue_windows_split_one_block_across_two_clips():
